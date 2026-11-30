@@ -4,16 +4,11 @@
     font-synthesis: none;
     text-rendering: optimizelegibility;
     background: #14171b;
-    font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif
 }
 
 * {
     box-sizing: border-box
-}
-
-/* Babylon.js が自動挿入するデフォルト VR ボタンを非表示 */
-.xr-button-overlay .babylonVRicon {
-    display: none !important;
 }
 
 html,
@@ -95,18 +90,6 @@ body.sidebar-resizing canvas {
     display: none;
 }
 
-.brand {
-    align-items: center;
-    display: flex
-}
-
-.brand h1 {
-    letter-spacing: 0;
-    padding: 12px 0;
-    font-size: 18px;
-    font-weight: 650
-}
-
 .panel {
     border-top: 1px solid #2c323a;
     flex-direction: column;
@@ -183,27 +166,21 @@ body.sidebar-resizing canvas {
     display: flex
 }
 
-.file-input,
-.motion-input,
-.gravity-magnitude-input,
-.mode-select {
+.mode-select,
+.graphics-quality-select,
+.graphics-material-select {
     color: #eef3f8;
     background: #242a31;
     border: 1px solid #44505d;
     border-radius: 6px;
-    min-height: 36px
+    min-height: 36px;
+    padding: 0 8px
 }
 
-.file-input,
-.motion-input {
-    padding: 8px
-}
-
-.gravity-magnitude-input {
+.settings-group input[type="range"] {
+    width: 100%;
     accent-color: #7aa2d8
 }
-
-
 
 .color-input {
     background: #242a31;
@@ -216,10 +193,13 @@ body.sidebar-resizing canvas {
 
 .status {
     color: #c7d1dc;
+    border-top: 1px solid #2c323a;
     min-height: 40px;
     margin: auto 0 0;
-    font-size: 13px;
-    line-height: 1.5
+    padding: 12px 0;
+    font-size: 12px;
+    line-height: 1.5;
+    overflow-wrap: anywhere
 }
 
 .action-button {
@@ -236,16 +216,6 @@ body.sidebar-resizing canvas {
     color: #87919d;
     cursor: not-allowed;
     background: #242a31
-}
-
-.playback-button-row {
-    gap: 8px;
-    display: flex
-}
-
-.playback-button-row .action-button {
-    flex: 1;
-    min-width: 0
 }
 
 .checkbox-field {
@@ -283,7 +253,6 @@ body.sidebar-resizing canvas {
 
 
 
-.motion-list,
 .model-list {
     flex-direction: column;
     gap: 8px;
@@ -298,54 +267,29 @@ body.sidebar-resizing canvas {
     line-height: 1.5
 }
 
-.loaded-model-name {
-    color: #8fc7ff;
-    overflow-wrap: anywhere;
-    min-height: 18px;
+.motion-entry,
+.model-entry {
+    color: #c7d1dc;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 0;
     font-size: 12px;
     line-height: 1.5
 }
 
-.pending-load {
-    color: #8fd8ff;
-    overflow-wrap: anywhere;
-    margin-top: 4px;
-    font-size: 12px;
-    font-weight: 600;
-    line-height: 1.5;
-    display: block
-}
-
-.pending-load[hidden] {
-    display: none
-}
-
-.file-error {
-    color: #ff6b6b;
-    overflow-wrap: anywhere;
-    margin-top: 6px;
-    font-size: 12px;
-    line-height: 1.5;
-    display: block
-}
-
-.file-error[hidden] {
-    display: none
-}
-
-.motion-entry,
-.model-entry {
-    color: #c7d1dc;
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    align-items: center;
-    gap: 8px;
-    font-size: 12px;
-    line-height: 1.5;
-    display: grid
+.motion-entry span,
+.model-entry span {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap
 }
 
 .motion-entry span {
-    overflow-wrap: anywhere
+    font-size: 10px
 }
 
 .motion-group > summary {
@@ -364,66 +308,12 @@ body.sidebar-resizing canvas {
     padding-left: 10px
 }
 
-.motion-remove-button {
-    color: #aeb9c5;
-    cursor: pointer;
-    background: 0 0;
-    border: 0;
-    border-radius: 6px;
-    place-items: center;
-    width: 32px;
-    height: 32px;
-    display: grid
-}
-
-.motion-remove-button:hover {
-    color: #fff;
-    background: #343d47
-}
-
-.motion-remove-button:disabled {
-    color: #66717d;
-    cursor: not-allowed
-}
-
-.motion-remove-button svg {
-    fill: currentColor;
-    width: 16px;
-    height: 16px
-}
-
 .viewer {
     background: #20242a;
     min-width: 0;
     min-height: 0;
     align-self: stretch;
     position: relative
-}
-
-.viewer:fullscreen {
-    background: #20242a;
-    width: 100%;
-    height: 100%
-}
-
-/* フルスクリーン時は左カラムを非表示にしてviewerを全幅に */
-:fullscreen .sidebar,
-:-webkit-full-screen .sidebar {
-    display: none
-}
-
-:fullscreen .app-shell,
-:-webkit-full-screen .app-shell {
-    grid-template-columns: 1fr;
-    grid-template-rows: 1fr;
-    height: 100%
-}
-
-/* portrait時のorderとheightをフルスクリーン時はリセット */
-:fullscreen .viewer,
-:-webkit-full-screen .viewer {
-    order: unset;
-    height: 100% !important
 }
 
 .viewer canvas {
@@ -484,11 +374,6 @@ body.sidebar-resizing canvas {
     right: 14px
 }
 
-.viewer-overlay--fullscreen {
-    flex-direction: row;
-    inset: auto auto 14px 14px
-}
-
 /* overlay の再生・リセットボタンは常時表示 */
 .overlay-playback-toggle,
 .overlay-reset-button {
@@ -533,80 +418,51 @@ body.sidebar-resizing canvas {
     height: 24px
 }
 
-.sidebar-footer {
-    border-top: 1px solid #2c323a;
-    flex-direction: column;
-    gap: 8px;
-    margin-top: auto;
-    padding-top: 12px;
-    font-size: 12px;
-    display: flex
-}
-
-.sidebar-footer__notice {
-    color: #8fa3b8;
-    margin: 0;
-    font-size: 11px;
-    line-height: 1.5
-}
-
-.sidebar-footer__link {
-    color: #8fa3b8;
-    text-decoration: none
-}
-
-.sidebar-footer__link:hover {
-    color: #c7d1dc;
-    text-decoration: underline
-}
-
-/* 横幅 760px 以下：縦積みレイアウト */
-@media (width<=760px) {
-    .app-shell {
-        grid-template-rows: 1fr auto;
-        grid-template-columns: 1fr
-    }
-
-    .sidebar {
-        border-bottom: 1px solid #2c323a;
-        border-right: 0
-    }
-
-    .sidebar-resizer {
-        display: none
-    }
-
-    .viewer:not(:fullscreen) {
-        height: 40vh;
-    }
-}
-
-/* 縦長スクリーン（portrait）：非フルスクリーンはビューワー縦幅を抑えてサイドバーを下に表示 */
-@media (orientation: portrait) {
+/* 横幅 760px 以下・縦長スクリーン：ビューワーを上（40vh）、サイドバーを下に配置 */
+@media (max-width: 760px), (orientation: portrait) {
     .app-shell {
         grid-template-columns: 1fr;
-        grid-template-rows: auto 1fr;
+        grid-template-rows: auto minmax(0, 1fr);
         height: 100vh;
         height: 100dvh
     }
 
+    .viewer {
+        order: 1;
+        height: 40vh;
+        height: 40dvh
+    }
+
     .sidebar {
-        display: flex;
+        order: 2;
         border-right: 0;
-        border-bottom: 1px solid #2c323a;
-        flex: 1;
-        order: 1
+        border-top: 1px solid #2c323a
     }
 
     .sidebar-resizer {
         display: none
     }
+}
 
-    .viewer:not(:fullscreen) {
-        height: 40vh;
-        height: 40dvh;
-        order: 2
-    }
+/* フルスクリーン時はサイドバーを非表示にし、viewer を全画面に広げる */
+:fullscreen .sidebar,
+:-webkit-full-screen .sidebar {
+    display: none
+}
+
+:fullscreen .app-shell,
+:-webkit-full-screen .app-shell {
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr;
+    height: 100%
+}
+
+:fullscreen .viewer,
+:-webkit-full-screen .viewer {
+    order: unset;
+    background: #20242a;
+    width: 100%;
+    height: 100%
 }
 
 /* VRセッション中のオーバーレイ表示制御 */
@@ -653,6 +509,10 @@ body.sidebar-resizing canvas {
     opacity: 0;
     transition: opacity 0.25s ease;
     pointer-events: none;
+}
+
+.modal[hidden] {
+    display: none !important;
 }
 
 .modal:not([hidden]) {
@@ -722,7 +582,7 @@ body.sidebar-resizing canvas {
     background: #242a31;
     border: 1px solid #3a4450;
     border-radius: 6px;
-    padding: 8px 12px !important;
+    padding: 8px 12px;
     margin-bottom: 8px;
     transition: border-color 0.2s, background 0.2s;
 }
@@ -762,6 +622,7 @@ body.pseudo-fullscreen .viewer {
 
 .console-actions {
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
     align-items: center;
     gap: 8px;
@@ -842,7 +703,7 @@ body.pseudo-fullscreen .viewer {
     transition: opacity 0.3s cubic-bezier(0.4, 0, 0.2, 1), transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
     transform: translateY(0);
     opacity: 1;
-    font-family: 'Outfit', 'Inter', ui-sans-serif, system-ui, sans-serif;
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     min-width: 110px;
 }
 

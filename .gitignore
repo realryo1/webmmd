@@ -4,6 +4,7 @@ node_modules/
 # ビルド成果物 (Viteの出力先)
 dist/
 dist-ssr/
+dev-dist/
 
 # キャッシュや一時ファイル
 .eslintcache

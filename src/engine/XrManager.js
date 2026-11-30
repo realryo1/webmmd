@@ -1,26 +1,41 @@
-import { WebXRDefaultExperience, WebXRState, WebXRFeatureName, Vector3, Matrix, Color4, Quaternion } from "@babylonjs/core";
+import { WebXRState } from "@babylonjs/core/XR/webXRTypes";
+import { WebXRFeatureName } from "@babylonjs/core/XR/webXRFeaturesManager";
+import "@babylonjs/core/Helpers/sceneHelpers";
+import { Vector3, Quaternion } from "@babylonjs/core/Maths/math.vector";
+import { Color4 } from "@babylonjs/core/Maths/math.color";
 
 export class XrManager {
   scene = null;
   ground = null;
   xrHelper = null;
 
-  mmdManager = null;
   babylonEngine = null;
   _savedClearColor = null;
   _savedGroundEnabled = true;
+  _savedShadowGroundEnabled = true;
   _savedCameraState = null;
+  _isPassthroughActive = false;
   _desktopRestorePending = false;
-  _desktopRestoreScheduled = false;
-  _viewerElement = null;
+  _restoreTimerId = null;
 
-  // 自前移動制御用の状態 (マイクラクリエのように加速なし、常に一定量)
+  _vrButtonElement = null;
+  _onVrButtonClick = null;
+  _beforeRenderObserver = null;
+
+  // 自前移動制御用の状態 (加速なし、フレームレート非依存の一定速度)
   leftStickValues = { x: 0, y: 0 };
   rightStickX = 0;
   isMovingUp = false;
   isMovingDown = false;
-  moveSpeed = 0.03; // m/frame (一定速度、1/3に調整)
-  verticalSpeed = 0.015;
+  moveSpeed = 1.8; // m/sec (旧 0.03 m/frame @ 60fps 相当)
+  verticalSpeed = 0.9; // m/sec (旧 0.015 m/frame @ 60fps 相当)
+  rotationSpeed = 1.8; // rad/sec (旧 0.03 rad/frame @ 60fps 相当)
+
+  // 毎フレームの GC 削減用ワークオブジェクト
+  _tmpForward = new Vector3();
+  _tmpRight = new Vector3();
+  _tmpMoveDir = new Vector3();
+  _tmpRotation = new Quaternion();
 
   constructor(scene, ground) {
     this.scene = scene;
@@ -29,14 +44,16 @@ export class XrManager {
 
   async initialize(vrButtonElement) {
     try {
-      this._viewerElement = document.querySelector(".viewer");
-
       // disableDefaultUI: true を指定してデフォルトUIの自動生成を防止
       // disableTeleportation: true を指定してデフォルトのテレポート＆スナップ回転を無効化
+      // inputOptions.doNotLoadControllerMeshes: true で外部 CDN からのコントローラーメッシュ取得を遮断（PWA オフライン要件）
       this.xrHelper = await this.scene.createDefaultXRExperienceAsync({
         floorMeshes: [this.ground],
         uiOptions: {
           disableDefaultUI: true
+        },
+        inputOptions: {
+          doNotLoadControllerMeshes: true
         },
         disableTeleportation: true,
         optionalFeatures: ["xr-legacy-passthrough", "background-removal"]
@@ -44,10 +61,12 @@ export class XrManager {
 
       // 独自ボタン (overlay-vr-button) を利用可能にする
       if (vrButtonElement) {
+        this._vrButtonElement = vrButtonElement;
         vrButtonElement.disabled = false;
         vrButtonElement.title = "VRモードを開始";
 
-        vrButtonElement.addEventListener("click", async () => {
+        this._onVrButtonClick = async () => {
+          if (!this.xrHelper) return;
           const state = this.xrHelper.baseExperience.state;
           if (state === WebXRState.IN_XR) {
             await this.xrHelper.baseExperience.exitXRAsync();
@@ -57,19 +76,25 @@ export class XrManager {
             const sessionMode = passthrough ? "immersive-ar" : "immersive-vr";
             await this.xrHelper.baseExperience.enterXRAsync(sessionMode, "local-floor");
           }
-        });
+        };
+        vrButtonElement.addEventListener("click", this._onVrButtonClick);
       }
 
       // ボタン有無に関わらず状態監視（スマホのブラウザ終了ボタン含む）
       this.xrHelper.baseExperience.onStateChangedObservable.add((state) => {
         if (state === WebXRState.IN_XR) {
+          // 保留中のデスクトップ復元タイマーがあればキャンセル
+          if (this._restoreTimerId !== null) {
+            clearTimeout(this._restoreTimerId);
+            this._restoreTimerId = null;
+          }
+
           if (vrButtonElement) {
             vrButtonElement.title = "VRモードを終了";
-            vrButtonElement.classList.add("active");
+            vrButtonElement.classList.add("overlay-button--active");
           }
-          this._viewerElement?.classList.add("xr-active");
 
-          // 終了時に戻すため、デスクトップ側のカメラ状態を保存
+          // 終了時に戻すため、デスクトップ側のカメラ・背景・床状態を保存
           this._saveDesktopState();
           this._desktopRestorePending = true;
 
@@ -80,25 +105,14 @@ export class XrManager {
             this.xrHelper.baseExperience.sessionManager.worldScalingFactor = 12.5;
           }
 
-          // パススルー設定の自動適用
+          // パススルー設定の自動適用（重複処理を避け setPassthroughEnabled に一本化）
           const passthrough = localStorage.getItem("vr-passthrough-enabled") === "true";
           this.setPassthroughEnabled(passthrough);
-          if (passthrough) {
-            if (!this._savedClearColor) {
-              this._savedClearColor = this.scene.clearColor.clone();
-            }
-            this.scene.clearColor = new Color4(0, 0, 0, 0);
-            if (this.ground) {
-              this._savedGroundEnabled = this.ground.isEnabled();
-              this.ground.setEnabled(false);
-            }
-          }
         } else if (state === WebXRState.NOT_IN_XR) {
           if (vrButtonElement) {
             vrButtonElement.title = "VRモードを開始";
-            vrButtonElement.classList.remove("active");
+            vrButtonElement.classList.remove("overlay-button--active");
           }
-          this._viewerElement?.classList.remove("xr-active");
 
           // worldScalingFactor を 1.0倍に戻す
           if (this.xrHelper.baseExperience.sessionManager) {
@@ -114,7 +128,6 @@ export class XrManager {
 
       // スマホの左上バツ等、ブラウザ主導の session.end でも確実に復元
       this.xrHelper.baseExperience.sessionManager.onXRSessionEnded.add(() => {
-        this._viewerElement?.classList.remove("xr-active");
         this._scheduleDesktopRestore();
       });
 
@@ -126,7 +139,7 @@ export class XrManager {
       });
 
       // 毎フレームの移動・回転・上下更新処理 (自前処理で一定速度・平面移動を実現)
-      this.scene.onBeforeRenderObservable.add(() => {
+      this._beforeRenderObserver = this.scene.onBeforeRenderObservable.add(() => {
         this.updateXrMovement();
       });
 
@@ -151,12 +164,17 @@ export class XrManager {
       };
     }
 
-    if (!this._savedClearColor) {
+    if (!this._savedClearColor && this.scene) {
       this._savedClearColor = this.scene.clearColor.clone();
     }
 
-    if (this.ground) {
-      this._savedGroundEnabled = this.ground.isEnabled();
+    if (!this._isPassthroughActive) {
+      if (this.ground) {
+        this._savedGroundEnabled = this.ground.isEnabled();
+      }
+      if (this.babylonEngine?.shadowGround) {
+        this._savedShadowGroundEnabled = this.babylonEngine.shadowGround.isEnabled();
+      }
     }
   }
 
@@ -164,27 +182,28 @@ export class XrManager {
     if (!this._desktopRestorePending && !this._savedCameraState && !this._savedClearColor) {
       return;
     }
-    if (this._desktopRestoreScheduled) {
+    if (this._restoreTimerId !== null) {
       return;
     }
-    this._desktopRestoreScheduled = true;
 
-    // session end ハンドラ内では Babylon が直後に requester を null にするため遅延必須
-    const run = () => this._restoreDesktopState();
-    setTimeout(run, 0);
-    setTimeout(run, 100);
-    setTimeout(run, 400);
+    // session end ハンドラ内では Babylon が直後に後処理を行うため1回だけ遅延復元する
+    this._restoreTimerId = setTimeout(() => {
+      this._restoreTimerId = null;
+      this._restoreDesktopState();
+    }, 50);
   }
 
   _restoreDesktopState() {
+    if (!this.scene) return;
+
     // 不透明背景へ強制復元（パススルー時の透明 clearColor 残りを防ぐ）
     if (this._savedClearColor) {
       const c = this._savedClearColor;
       this.scene.clearColor = new Color4(c.r, c.g, c.b, 1.0);
       this._savedClearColor = null;
     } else if (this.babylonEngine) {
-      const uiColor = document.querySelector(".color-input")?.value || "#0b1118";
-      this.babylonEngine.setBackgroundColor(uiColor);
+      const bgColor = this.babylonEngine.getBackgroundColor?.() || "#0b1118";
+      this.babylonEngine.setBackgroundColor(bgColor);
     } else {
       this.scene.clearColor = new Color4(0.04, 0.07, 0.09, 1.0);
     }
@@ -192,6 +211,10 @@ export class XrManager {
     if (this.ground) {
       this.ground.setEnabled(this._savedGroundEnabled);
     }
+    if (this.babylonEngine?.shadowGround) {
+      this.babylonEngine.shadowGround.setEnabled(this._savedShadowGroundEnabled);
+    }
+    this._isPassthroughActive = false;
 
     // Babylon が XR カメラ位置で ArcRotateCamera を上書きするため、保存値で戻す
     if (this.babylonEngine?.camera && this._savedCameraState) {
@@ -204,7 +227,8 @@ export class XrManager {
       this._savedCameraState = null;
     }
 
-    this.leftStickValues = { x: 0, y: 0 };
+    this.leftStickValues.x = 0;
+    this.leftStickValues.y = 0;
     this.rightStickX = 0;
     this.isMovingUp = false;
     this.isMovingDown = false;
@@ -214,8 +238,6 @@ export class XrManager {
     }
 
     this._desktopRestorePending = false;
-    this._desktopRestoreScheduled = false;
-    this._viewerElement?.classList.remove("xr-active");
   }
 
   setupControllerInput(motionController) {
@@ -264,40 +286,55 @@ export class XrManager {
 
     const camera = this.xrHelper.baseExperience.camera;
     const scaling = this.xrHelper.baseExperience.sessionManager?.worldScalingFactor || 1.0;
+    const rawDeltaMs = this.scene?.getEngine()?.getDeltaTime() ?? 16.666;
+    const dt = Math.min(Math.max(rawDeltaMs / 1000, 0), 0.1);
 
     // 1. 前後左右の平面移動 (左スティック)
     if (Math.abs(this.leftStickValues.x) > 0.1 || Math.abs(this.leftStickValues.y) > 0.1) {
-      // カメラの向きベクトルを取得 (Y軸方向は無視して水平移動にする)
-      const forward = camera.getForwardRay().direction;
-      forward.y = 0;
-      forward.normalize();
+      // カメラの向きベクトルを ToRef で取得し、Y 成分を落として水平移動
+      camera.getDirectionToRef(Vector3.ForwardReadOnly, this._tmpForward);
+      this._tmpForward.y = 0;
 
-      // 左手座標系における右方向ベクトル
-      const right = Vector3.Cross(Vector3.Up(), forward).normalize();
+      // 真上/真下を向いているときはゼロベクトル正規化（NaN）を回避
+      if (this._tmpForward.lengthSquared() >= 1e-6) {
+        this._tmpForward.normalize();
 
-      // 移動ベクトルの算出 (逆移動を修正するため、yはプラス、xはマイナスで加算)
-      const moveDirection = forward.scale(this.leftStickValues.y)
-        .add(right.scale(-this.leftStickValues.x));
+        // 左手座標系における右方向ベクトル
+        Vector3.CrossToRef(Vector3.UpReadOnly, this._tmpForward, this._tmpRight);
+        if (this._tmpRight.lengthSquared() >= 1e-6) {
+          this._tmpRight.normalize();
+        }
 
-      // worldScalingFactor に合わせて速度をスケールし、常に一定量移動
-      const speed = this.moveSpeed * scaling;
-      camera.position.addInPlace(moveDirection.scale(speed));
+        // 移動ベクトルの算出 (yはプラス、xはマイナスで加算)
+        this._tmpMoveDir.copyFrom(this._tmpForward).scaleInPlace(this.leftStickValues.y);
+        this._tmpRight.scaleInPlace(-this.leftStickValues.x);
+        this._tmpMoveDir.addInPlace(this._tmpRight);
+
+        // worldScalingFactor と dt に合わせてフレームレート非依存で一定速度移動
+        const speed = this.moveSpeed * scaling * dt;
+        this._tmpMoveDir.scaleInPlace(speed);
+        camera.position.addInPlace(this._tmpMoveDir);
+      }
     }
 
-    // 2. 右スティックによる滑らかな回転 (スムース回転 - 逆回転を修正するためマイナスを適用)
+    // 2. 右スティックによる滑らかな回転 (スムース回転)
     if (Math.abs(this.rightStickX) > 0.1) {
-      const rotationSpeed = 0.03; // ラジアン/フレーム
-      if (this.xrHelper.baseExperience.container) {
-        this.xrHelper.baseExperience.container.rotationQuaternion = 
-          this.xrHelper.baseExperience.container.rotationQuaternion || Quaternion.Identity();
-        
-        const rotation = Quaternion.RotationAxis(Vector3.Up(), -this.rightStickX * rotationSpeed);
-        this.xrHelper.baseExperience.container.rotationQuaternion.multiplyInPlace(rotation);
+      const container = this.xrHelper.baseExperience.container;
+      if (container) {
+        if (!container.rotationQuaternion) {
+          container.rotationQuaternion = Quaternion.Identity();
+        }
+        Quaternion.RotationAxisToRef(
+          Vector3.UpReadOnly,
+          -this.rightStickX * this.rotationSpeed * dt,
+          this._tmpRotation
+        );
+        container.rotationQuaternion.multiplyInPlace(this._tmpRotation);
       }
     }
 
     // 3. 上下移動 (X/Yボタン)
-    const vSpeed = this.verticalSpeed * scaling;
+    const vSpeed = this.verticalSpeed * scaling * dt;
     if (this.isMovingUp) {
       camera.position.y += vSpeed;
     }
@@ -308,42 +345,97 @@ export class XrManager {
 
   setPassthroughEnabled(enabled) {
     if (!this.xrHelper) return;
-    const fm = this.xrHelper.baseExperience.featuresManager;
+    const baseExp = this.xrHelper.baseExperience;
+    const fm = baseExp.featuresManager;
+    const isInXr = baseExp.state === WebXRState.IN_XR;
 
     // WebXRのパススルー機能（ARカメラ背景）を有効/無効化
     try {
       if (enabled) {
+        // 既に immersive-vr セッションで起動中の場合、動的パススルー切替は不可のため背景透明化・床非表示を抑止
+        const currentSessionMode = baseExp.sessionManager?.sessionMode;
+        if (isInXr && currentSessionMode && currentSessionMode !== "immersive-ar") {
+          console.warn(
+            `Cannot enable passthrough dynamically during '${currentSessionMode}' session. Re-enter XR with passthrough enabled.`
+          );
+          return;
+        }
         fm.enableFeature(WebXRFeatureName.XR_LEGACY_PASSTHROUGH, "latest");
       } else {
         fm.disableFeature(WebXRFeatureName.XR_LEGACY_PASSTHROUGH);
       }
 
-      // VRモード実行中の場合、背景と地面の状態も連動させる
-      if (this.xrHelper.baseExperience.state === WebXRState.IN_XR) {
+      // XR 実行中の場合、背景と床（ground / shadowGround）の状態も連動させる
+      if (isInXr) {
         if (enabled) {
-          if (!this._savedClearColor) {
-            this._savedClearColor = this.scene.clearColor.clone();
+          if (!this._isPassthroughActive) {
+            if (!this._savedClearColor && this.scene) {
+              this._savedClearColor = this.scene.clearColor.clone();
+            }
+            if (this.ground) {
+              this._savedGroundEnabled = this.ground.isEnabled();
+            }
+            if (this.babylonEngine?.shadowGround) {
+              this._savedShadowGroundEnabled = this.babylonEngine.shadowGround.isEnabled();
+            }
           }
-          this.scene.clearColor = new Color4(0, 0, 0, 0);
+          if (this.scene) {
+            this.scene.clearColor = new Color4(0, 0, 0, 0);
+          }
           if (this.ground) {
-            this._savedGroundEnabled = this.ground.isEnabled();
             this.ground.setEnabled(false);
           }
+          if (this.babylonEngine?.shadowGround) {
+            this.babylonEngine.shadowGround.setEnabled(false);
+          }
+          this._isPassthroughActive = true;
         } else {
-          if (this._savedClearColor) {
-            this.scene.clearColor = this._savedClearColor;
+          if (this._savedClearColor && this.scene) {
+            const c = this._savedClearColor;
+            this.scene.clearColor = new Color4(c.r, c.g, c.b, 1.0);
             this._savedClearColor = null;
           } else if (this.babylonEngine) {
-            const uiColor = document.querySelector(".color-input")?.value || "#0b1118";
-            this.babylonEngine.setBackgroundColor(uiColor);
+            const bgColor = this.babylonEngine.getBackgroundColor?.() || "#0b1118";
+            this.babylonEngine.setBackgroundColor(bgColor);
           }
           if (this.ground) {
             this.ground.setEnabled(this._savedGroundEnabled);
           }
+          if (this.babylonEngine?.shadowGround) {
+            this.babylonEngine.shadowGround.setEnabled(this._savedShadowGroundEnabled);
+          }
+          this._isPassthroughActive = false;
         }
       }
     } catch (e) {
       console.warn("Failed to toggle Passthrough feature", e);
     }
+  }
+
+  dispose() {
+    if (this._restoreTimerId !== null) {
+      clearTimeout(this._restoreTimerId);
+      this._restoreTimerId = null;
+    }
+
+    if (this._vrButtonElement && this._onVrButtonClick) {
+      this._vrButtonElement.removeEventListener("click", this._onVrButtonClick);
+    }
+    this._vrButtonElement = null;
+    this._onVrButtonClick = null;
+
+    if (this._beforeRenderObserver && this.scene) {
+      this.scene.onBeforeRenderObservable.remove(this._beforeRenderObserver);
+    }
+    this._beforeRenderObserver = null;
+
+    if (this.xrHelper) {
+      this.xrHelper.dispose();
+      this.xrHelper = null;
+    }
+
+    this.scene = null;
+    this.ground = null;
+    this.babylonEngine = null;
   }
 }

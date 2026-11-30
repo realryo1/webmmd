@@ -1,35 +1,34 @@
 import JSZip from "jszip";
 
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+const sjisDecoder = new TextDecoder("shift_jis");
+
 export async function extractZipEntries(zipFile) {
-  const arrayBuffer = await new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = () => reject(reader.error);
-    reader.readAsArrayBuffer(zipFile);
-  });
+  const arrayBuffer = await zipFile.arrayBuffer();
 
   const zip = await JSZip.loadAsync(arrayBuffer, {
     decodeFileName: (bytes) => {
-      // Shift_JISデコード（日本のMMDアセット対応）
+      // UTF-8 を優先判定し、不正バイト列の場合のみ Shift_JIS へフォールバック（日本の MMD アセット対応）
       try {
-        return new TextDecoder("shift_jis").decode(bytes);
-      } catch (e) {
-        return new TextDecoder("utf-8").decode(bytes);
+        return utf8Decoder.decode(bytes);
+      } catch (_) {
+        return sjisDecoder.decode(bytes);
       }
     }
   });
 
-  const entries = [];
-  for (const [relativePath, file] of Object.entries(zip.files)) {
-    if (file.dir) continue;
-    const cleanPath = relativePath.replace(/\\/g, "/").replace(/^\/+/, "").toLowerCase();
-    const blob = await file.async("blob");
-    entries.push({
-      path: cleanPath,
-      blob: blob,
-      name: cleanPath.split("/").pop() || ""
-    });
-  }
+  const fileEntries = Object.entries(zip.files).filter(([, file]) => !file.dir);
+  const entries = await Promise.all(
+    fileEntries.map(async ([relativePath, file]) => {
+      const cleanPath = relativePath.replace(/\\/g, "/").replace(/^\/+/, "").toLowerCase();
+      const blob = await file.async("blob");
+      return {
+        path: cleanPath,
+        blob,
+        name: cleanPath.split("/").pop() || ""
+      };
+    })
+  );
 
   return entries;
 }

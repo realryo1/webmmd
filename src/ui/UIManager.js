@@ -1,6 +1,13 @@
 import { extractZipEntries } from "../utils/zipLoader";
 import yaml from "js-yaml";
-import { saveDirectoryHandle, getDirectoryHandle, clearDirectoryHandle, resetAllData } from "../utils/db";
+import { saveDirectoryHandle, getDirectoryHandle, resetAllData } from "../utils/db";
+
+const AUDIO_FILE_RE = /\.(mp3|wav|ogg|m4a)$/i;
+const SCENE_BASE_SETTINGS_KEY = "webmmd-scene-base-settings";
+const SAVED_SCENES_KEY = "webmmd-saved-scenes";
+
+const PLAY_ICON_SVG = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7L8 5Z"></path></svg>`;
+const PAUSE_ICON_SVG = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h4v14H6V5Zm8 0h4v14h-4V5Z"></path></svg>`;
 
 export class UIManager {
   engine = null;
@@ -8,18 +15,19 @@ export class UIManager {
   xrManager = null;
   directoryHandle = null;
   _motionApplyInFlight = false;
+  _audioByDirAndBase = new Set();
+  _audioByBase = new Set();
+  _resourceMonitorTimer = null;
+  _consoleScrollRaf = 0;
+  _originalConsole = null;
+  _zipModelSelectCancel = null;
+  _disposables = [];
 
   // DOM要素の保持
-  fileInput = null;
-  motionInput = null;
-  loadedModelName = null;
-
   colorInput = null;
   backgroundModeSelect = null;
   gravityMagnitudeInput = null;
   gravityMagnitudeValue = null;
-  pixelRatioSelect = null;
-  shadowResolutionSelect = null;
   vrPassthroughInput = null;
   autoPlayOnMotionToggle = null;
   physicsDisableToggle = null;
@@ -31,12 +39,7 @@ export class UIManager {
 
   assetsDirectoryInput = null;
   assetsPathDisplay = null;
-  assetsModelList = null;
   deployedModelsList = null;
-
-  playPauseButton = null;
-  resetButton = null;
-
 
   addModelWindowButton = null;
   modelSelectModal = null;
@@ -72,11 +75,36 @@ export class UIManager {
     this.setupConsoleHook();
   }
 
-  initElements() {
-    this.fileInput = document.querySelector(".file-input");
-    this.motionInput = document.querySelector(".motion-input");
-    this.loadedModelName = document.querySelector(".loaded-model-name");
+  _addGlobalListener(target, type, listener, options) {
+    target.addEventListener(type, listener, options);
+    this._disposables.push(() => target.removeEventListener(type, listener, options));
+  }
 
+  _loadSceneBaseSettings() {
+    try {
+      const raw = localStorage.getItem(SCENE_BASE_SETTINGS_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  _persistSceneBaseSettings() {
+    try {
+      const data = {
+        backgroundColor: this.colorInput ? this.colorInput.value : "#0b1118",
+        backgroundMode: this.backgroundModeSelect ? this.backgroundModeSelect.value : "grid",
+        gravity: this.gravityMagnitudeInput ? parseFloat(this.gravityMagnitudeInput.value) : 9.8,
+        breastPhysicsEnabled: this.breastPhysicsToggle ? this.breastPhysicsToggle.checked : true,
+        breastPhysicsInertia: this.breastPhysicsInertiaInput ? parseFloat(this.breastPhysicsInertiaInput.value) : 1.0
+      };
+      localStorage.setItem(SCENE_BASE_SETTINGS_KEY, JSON.stringify(data));
+    } catch (_) {
+      // ignore
+    }
+  }
+
+  initElements() {
     this.colorInput = document.querySelector(".color-input");
     this.backgroundModeSelect = document.querySelector(".mode-select");
 
@@ -91,6 +119,32 @@ export class UIManager {
     this.breastPhysicsToggle = document.querySelector(".breast-physics-toggle");
     this.breastPhysicsInertiaInput = document.querySelector(".breast-physics-inertia-input");
     this.breastPhysicsInertiaValue = document.querySelector(".breast-physics-inertia-value");
+
+    // 背景・重力・胸物理の永続化設定を復元してエンジンへ同期
+    const baseSettings = this._loadSceneBaseSettings();
+    const bgColor = typeof baseSettings.backgroundColor === "string" ? baseSettings.backgroundColor : "#0b1118";
+    if (this.colorInput) this.colorInput.value = bgColor;
+    this.engine?.setBackgroundColor?.(bgColor);
+
+    const bgMode = baseSettings.backgroundMode === "solid" ? "solid" : "grid";
+    if (this.backgroundModeSelect) this.backgroundModeSelect.value = bgMode;
+    this.engine?.setBackgroundMode?.(bgMode);
+
+    const gravity = typeof baseSettings.gravity === "number" && !Number.isNaN(baseSettings.gravity)
+      ? Math.min(50.0, Math.max(0.1, baseSettings.gravity))
+      : 9.8;
+    if (this.gravityMagnitudeInput) this.gravityMagnitudeInput.value = String(gravity);
+    if (this.gravityMagnitudeValue) this.gravityMagnitudeValue.textContent = gravity.toFixed(1);
+    this.engine?.setGravity?.(gravity);
+
+    const breastEnabled = baseSettings.breastPhysicsEnabled !== undefined ? Boolean(baseSettings.breastPhysicsEnabled) : true;
+    const breastInertia = typeof baseSettings.breastPhysicsInertia === "number" && !Number.isNaN(baseSettings.breastPhysicsInertia)
+      ? Math.min(10.0, Math.max(0.0, baseSettings.breastPhysicsInertia))
+      : 1.0;
+    if (this.breastPhysicsToggle) this.breastPhysicsToggle.checked = breastEnabled;
+    if (this.breastPhysicsInertiaInput) this.breastPhysicsInertiaInput.value = String(breastInertia);
+    if (this.breastPhysicsInertiaValue) this.breastPhysicsInertiaValue.textContent = breastInertia.toFixed(1);
+    this.mmdManager?.updateBreastPhysicsSettings?.(breastEnabled, breastInertia);
 
     this.vrPassthroughInput = document.querySelector(".vr-passthrough-toggle");
     if (this.vrPassthroughInput) {
@@ -122,11 +176,10 @@ export class UIManager {
       this.resourceMonitorToggle.checked = isEnabled;
       if (isEnabled) {
         this.resourceMonitorOverlay?.removeAttribute("hidden");
-        // UIManagerのコンストラクタ実行時点では engine がまだ完全に動いていない場合があるので、少し待つか
-        // 直接 start を呼び出す
         this.startResourceMonitor();
       } else {
         this.resourceMonitorOverlay?.setAttribute("hidden", "");
+        this.engine?.setPerformanceMonitoringEnabled?.(false);
       }
     }
 
@@ -142,10 +195,10 @@ export class UIManager {
     if (this.fpsLimitToggle && this.fpsLimitInput) {
       const isEnabled = localStorage.getItem("fps-limit-enabled") === "true";
       const savedVal = localStorage.getItem("fps-limit-value") || "60";
-      
+
       this.fpsLimitToggle.checked = isEnabled;
       this.fpsLimitInput.value = savedVal;
-      
+
       this.fpsLimitInput.disabled = !isEnabled;
 
       if (this.engine) {
@@ -160,26 +213,16 @@ export class UIManager {
 
     this.assetsDirectoryInput = document.getElementById("assets-directory-input");
     this.assetsPathDisplay = document.getElementById("assets-path-display");
-    this.assetsModelList = document.getElementById("assets-model-list");
     this.deployedModelsList = document.getElementById("deployed-models-list");
-    
-    this.playPauseButton = document.querySelector(".play-pause-button");
-    this.resetButton = document.querySelector(".reset-button");
 
     this.addModelWindowButton = document.getElementById("add-model-window-button");
     this.modelSelectModal = document.getElementById("model-select-modal");
     this.closeModelModal = document.getElementById("close-model-modal");
     this.modalModelList = document.getElementById("modal-model-list");
 
-    // VROverlayの再生・停止ボタンも紐付け
+    // オーバーレイの再生・リセットボタン
     this.overlayPlaybackButton = document.querySelector(".overlay-playback-toggle");
     this.overlayResetButton = document.querySelector(".overlay-reset-button");
-
-    // 初期UI状態設定
-    if (this.colorInput) this.colorInput.value = "#0b1118";
-    if (this.gravityMagnitudeInput) this.gravityMagnitudeInput.value = "9.8";
-    if (this.breastPhysicsToggle) this.breastPhysicsToggle.checked = true;
-    if (this.breastPhysicsStiffnessInput) this.breastPhysicsStiffnessInput.value = "1.0";
 
     // シーン管理DOMの初期化
     this.sceneSaveButton = document.getElementById("scene-save-button");
@@ -204,6 +247,7 @@ export class UIManager {
 
     this.updateDeployedModelsList();
     this.updateSavedScenesList();
+    this.updatePlaybackControls();
   }
 
   setupSidebarResize() {
@@ -244,24 +288,6 @@ export class UIManager {
       return next;
     };
 
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved) {
-        const parsed = parseInt(saved, 10);
-        if (!Number.isNaN(parsed)) {
-          applyWidth(parsed, { notify: false });
-          // CSS レイアウト反映後にキャンバス解像度を同期（通知しないと押しつぶされたままになる）
-          requestAnimationFrame(() => {
-            requestAnimationFrame(() => {
-              this.engine?.handleResize?.();
-            });
-          });
-        }
-      }
-    } catch (e) {
-      console.warn("Failed to load sidebar width:", e);
-    }
-
     let dragging = false;
     let moveRaf = 0;
     let lastClientX = 0;
@@ -276,7 +302,7 @@ export class UIManager {
       });
     };
 
-    const onPointerUp = () => {
+    const finishDrag = () => {
       if (!dragging) return;
       dragging = false;
       document.body.classList.remove("sidebar-resizing");
@@ -286,7 +312,9 @@ export class UIManager {
       }
       applyWidth(lastClientX, { save: true });
       window.removeEventListener("pointermove", onPointerMove);
-      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointerup", finishDrag);
+      window.removeEventListener("pointercancel", finishDrag);
+      window.removeEventListener("blur", finishDrag);
     };
 
     resizer.addEventListener("pointerdown", (e) => {
@@ -296,7 +324,9 @@ export class UIManager {
       lastClientX = e.clientX;
       document.body.classList.add("sidebar-resizing");
       window.addEventListener("pointermove", onPointerMove);
-      window.addEventListener("pointerup", onPointerUp);
+      window.addEventListener("pointerup", finishDrag);
+      window.addEventListener("pointercancel", finishDrag);
+      window.addEventListener("blur", finishDrag);
     });
 
     resizer.addEventListener("dblclick", () => {
@@ -320,10 +350,73 @@ export class UIManager {
       }
     });
 
-    window.addEventListener("resize", () => {
+    this._addGlobalListener(window, "resize", () => {
       if (!isDesktopLayout()) return;
       applyWidth(getCurrentWidth(), { notify: false });
     });
+
+    this._disposables.push(() => {
+      if (dragging) finishDrag();
+    });
+  }
+
+  async _clearServiceWorkerAndCaches() {
+    if ("serviceWorker" in navigator) {
+      const registrations = await navigator.serviceWorker.getRegistrations();
+      for (const registration of registrations) {
+        await registration.unregister();
+      }
+    }
+    if ("caches" in window) {
+      const keys = await caches.keys();
+      for (const key of keys) {
+        await caches.delete(key);
+      }
+    }
+  }
+
+  _loadSavedScenes() {
+    const raw = localStorage.getItem(SAVED_SCENES_KEY);
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  _upsertSavedScene(sceneName, yamlStr) {
+    const savedScenes = this._loadSavedScenes();
+    const existingIdx = savedScenes.findIndex(s => s.name === sceneName);
+    if (existingIdx !== -1) {
+      savedScenes[existingIdx].data = yamlStr;
+      savedScenes[existingIdx].date = Date.now();
+    } else {
+      savedScenes.push({
+        name: sceneName,
+        data: yamlStr,
+        date: Date.now()
+      });
+    }
+    localStorage.setItem(SAVED_SCENES_KEY, JSON.stringify(savedScenes));
+    this.updateSavedScenesList();
+  }
+
+  _getMeshRotationDegrees(mesh) {
+    if (mesh.rotationQuaternion) {
+      const euler = mesh.rotationQuaternion.toEulerAngles();
+      return [
+        (euler.x * 180) / Math.PI,
+        (euler.y * 180) / Math.PI,
+        (euler.z * 180) / Math.PI
+      ];
+    }
+    return [
+      (mesh.rotation.x * 180) / Math.PI,
+      (mesh.rotation.y * 180) / Math.PI,
+      (mesh.rotation.z * 180) / Math.PI
+    ];
   }
 
   setupEvents() {
@@ -377,20 +470,6 @@ export class UIManager {
       }
     });
 
-    // モデルファイル選択
-    this.fileInput?.addEventListener("change", async () => {
-      if (this.fileInput.files && this.fileInput.files.length > 0) {
-        await this.handleModelLoad(this.fileInput.files);
-      }
-    });
-
-    // モーションファイル選択
-    this.motionInput?.addEventListener("change", async () => {
-      if (this.motionInput.files && this.motionInput.files.length > 0) {
-        await this.handleMotionLoad(this.motionInput.files);
-      }
-    });
-
     // リソースモニタトグルイベント
     this.resourceMonitorToggle?.addEventListener("change", () => {
       const isChecked = this.resourceMonitorToggle.checked;
@@ -419,7 +498,7 @@ export class UIManager {
       if (this.fpsLimitInput) {
         this.fpsLimitInput.disabled = !isChecked;
       }
-      
+
       if (this.engine) {
         const val = this.fpsLimitInput ? parseInt(this.fpsLimitInput.value, 10) : 60;
         this.engine.setFpsLimit(isChecked ? val : null);
@@ -431,7 +510,6 @@ export class UIManager {
       let val = parseInt(this.fpsLimitInput.value, 10);
       if (isNaN(val)) return;
 
-      // 入力中の暫定的な値でも反映するが、範囲内にする
       let targetVal = val;
       if (targetVal < 1) targetVal = 1;
       if (targetVal > 240) targetVal = 240;
@@ -458,8 +536,6 @@ export class UIManager {
       }
     });
 
-
-
     // 再生・一時停止
     const togglePlay = () => {
       this.mmdManager.unlockAudios();
@@ -471,7 +547,6 @@ export class UIManager {
         this.setPlayButtonText("一時停止");
       }
     };
-    this.playPauseButton?.addEventListener("click", togglePlay);
     this.overlayPlaybackButton?.addEventListener("click", togglePlay);
 
     // アプリ全体の最初のインタラクションでオーディオのロック解除を試みる
@@ -480,26 +555,27 @@ export class UIManager {
       document.removeEventListener("click", unlockAllOnFirstInteraction);
       document.removeEventListener("touchstart", unlockAllOnFirstInteraction);
     };
-    document.addEventListener("click", unlockAllOnFirstInteraction);
-    document.addEventListener("touchstart", unlockAllOnFirstInteraction);
+    this._addGlobalListener(document, "click", unlockAllOnFirstInteraction);
+    this._addGlobalListener(document, "touchstart", unlockAllOnFirstInteraction);
 
     // リセット
     const reset = () => {
       this.mmdManager.reset();
     };
-    this.resetButton?.addEventListener("click", reset);
     this.overlayResetButton?.addEventListener("click", reset);
-
-
 
     // 背景色
     this.colorInput?.addEventListener("input", () => {
       this.engine.setBackgroundColor(this.colorInput.value);
     });
+    this.colorInput?.addEventListener("change", () => {
+      this._persistSceneBaseSettings();
+    });
 
     // 背景モード
     this.backgroundModeSelect?.addEventListener("change", () => {
       this.engine.setBackgroundMode(this.backgroundModeSelect.value);
+      this._persistSceneBaseSettings();
     });
 
     this._setupGraphicsEvents();
@@ -507,8 +583,13 @@ export class UIManager {
     // 重力
     this.gravityMagnitudeInput?.addEventListener("input", () => {
       const magnitude = parseFloat(this.gravityMagnitudeInput.value);
-      this.gravityMagnitudeValue.textContent = magnitude.toFixed(1);
+      if (this.gravityMagnitudeValue) {
+        this.gravityMagnitudeValue.textContent = magnitude.toFixed(1);
+      }
       this.engine.setGravity(magnitude);
+    });
+    this.gravityMagnitudeInput?.addEventListener("change", () => {
+      this._persistSceneBaseSettings();
     });
 
     // 胸の物理演算トグル
@@ -516,6 +597,7 @@ export class UIManager {
       const enabled = this.breastPhysicsToggle.checked;
       const inertia = this.breastPhysicsInertiaInput ? parseFloat(this.breastPhysicsInertiaInput.value) : 1.0;
       this.mmdManager.updateBreastPhysicsSettings(enabled, inertia);
+      this._persistSceneBaseSettings();
     });
 
     // 胸の慣性力倍率
@@ -526,6 +608,9 @@ export class UIManager {
       }
       const enabled = this.breastPhysicsToggle ? this.breastPhysicsToggle.checked : true;
       this.mmdManager.updateBreastPhysicsSettings(enabled, inertia);
+    });
+    this.breastPhysicsInertiaInput?.addEventListener("change", () => {
+      this._persistSceneBaseSettings();
     });
 
     // パススルー
@@ -577,20 +662,27 @@ export class UIManager {
     const onFullscreenChange = () => {
       const isNativeFullscreen = !!(document.fullscreenElement || document.webkitFullscreenElement);
       if (isNativeFullscreen) {
-        this.fullscreenButton?.classList.add("is-active");
-      } else {
-        if (!document.body.classList.contains("pseudo-fullscreen")) {
-          this.fullscreenButton?.classList.remove("is-active");
-        }
+        this.fullscreenButton?.classList.add("overlay-button--active");
+      } else if (!document.body.classList.contains("pseudo-fullscreen")) {
+        this.fullscreenButton?.classList.remove("overlay-button--active");
       }
       window.dispatchEvent(new Event("resize"));
     };
 
-    document.addEventListener("fullscreenchange", onFullscreenChange);
-    document.addEventListener("webkitfullscreenchange", onFullscreenChange);
+    this._addGlobalListener(document, "fullscreenchange", onFullscreenChange);
+    this._addGlobalListener(document, "webkitfullscreenchange", onFullscreenChange);
 
-    window.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && document.body.classList.contains("pseudo-fullscreen")) {
+    this._addGlobalListener(window, "keydown", (e) => {
+      if (e.key !== "Escape") return;
+      if (this._zipModelSelectCancel) {
+        this._zipModelSelectCancel();
+        return;
+      }
+      if (this.modelSelectModal && !this.modelSelectModal.hasAttribute("hidden")) {
+        this.modelSelectModal.setAttribute("hidden", "");
+        return;
+      }
+      if (document.body.classList.contains("pseudo-fullscreen")) {
         this.exitPseudoFullscreen();
       }
     });
@@ -636,31 +728,32 @@ export class UIManager {
       }
     });
 
+    // アプリのキャッシュ強制更新ボタン
+    const clearSwBtn = document.querySelector(".clear-service-worker-button");
+    clearSwBtn?.addEventListener("click", async () => {
+      if (confirm("アプリのキャッシュを強制更新してリロードしますか？\n\n※アセットフォルダやシーンなどのユーザーデータは削除されません。")) {
+        this.showLoading(true, "キャッシュを強制クリア中...");
+        try {
+          await this._clearServiceWorkerAndCaches();
+          window.location.reload();
+        } catch (err) {
+          console.error("Failed to clear service worker:", err);
+          alert("キャッシュのクリアに失敗しました: " + err.message);
+          this.showLoading(false);
+        }
+      }
+    });
+
     // ユーザーデータ完全リセットボタン
     const resetUserDataBtn = document.querySelector(".reset-user-data-button");
     resetUserDataBtn?.addEventListener("click", async () => {
       if (confirm("すべてのユーザーデータをリセットしますか？\n\n・アセットフォルダの設定\n・保存済みシーン\n・アプリキャッシュ\n\n⚠️ この操作は元に戻せません。初回訪問時の状態に戻ります。")) {
         this.showLoading(true, "ユーザーデータをリセット中...");
         try {
-          // IndexedDB を完全削除
           await resetAllData();
-          // localStorage を消去
           localStorage.clear();
-          // Service Worker を登録解除
-          if ("serviceWorker" in navigator) {
-            const registrations = await navigator.serviceWorker.getRegistrations();
-            for (const registration of registrations) {
-              await registration.unregister();
-            }
-          }
-          // キャッシュを消去
-          if ("caches" in window) {
-            const keys = await caches.keys();
-            for (const key of keys) {
-              await caches.delete(key);
-            }
-          }
-          window.location.reload(true);
+          await this._clearServiceWorkerAndCaches();
+          window.location.reload();
         } catch (err) {
           console.error("Failed to reset user data:", err);
           this.setStatusText("リセットに失敗しました。");
@@ -676,28 +769,7 @@ export class UIManager {
 
       try {
         const yamlStr = this.serializeCurrentScene();
-        const savedScenesJson = localStorage.getItem("webmmd-saved-scenes");
-        let savedScenes = [];
-        if (savedScenesJson) {
-          try {
-            savedScenes = JSON.parse(savedScenesJson);
-          } catch(e) {
-            savedScenes = [];
-          }
-        }
-        const existingIdx = savedScenes.findIndex(s => s.name === sceneName);
-        if (existingIdx !== -1) {
-          savedScenes[existingIdx].data = yamlStr;
-          savedScenes[existingIdx].date = Date.now();
-        } else {
-          savedScenes.push({
-            name: sceneName,
-            data: yamlStr,
-            date: Date.now()
-          });
-        }
-        localStorage.setItem("webmmd-saved-scenes", JSON.stringify(savedScenes));
-        this.updateSavedScenesList();
+        this._upsertSavedScene(sceneName, yamlStr);
         this.setStatusText(`シーン「${sceneName}」を保存しました。`);
       } catch (e) {
         console.error(e);
@@ -725,22 +797,9 @@ export class UIManager {
           await this.applySceneData(sceneData);
 
           // 読み込んだシーンをlocalStorageに保存する
-          const sceneName = file.name.replace(/\.[^/.]+$/, ""); // 拡張子を除いたファイル名
+          const sceneName = file.name.replace(/\.[^/.]+$/, "");
           try {
-            const savedScenesJson = localStorage.getItem("webmmd-saved-scenes");
-            let savedScenes = [];
-            if (savedScenesJson) {
-              try { savedScenes = JSON.parse(savedScenesJson); } catch(e) { savedScenes = []; }
-            }
-            const existingIdx = savedScenes.findIndex(s => s.name === sceneName);
-            if (existingIdx !== -1) {
-              savedScenes[existingIdx].data = yamlStr;
-              savedScenes[existingIdx].date = Date.now();
-            } else {
-              savedScenes.push({ name: sceneName, data: yamlStr, date: Date.now() });
-            }
-            localStorage.setItem("webmmd-saved-scenes", JSON.stringify(savedScenes));
-            this.updateSavedScenesList();
+            this._upsertSavedScene(sceneName, yamlStr);
           } catch (saveErr) {
             console.warn("シーンの自動保存に失敗しました:", saveErr);
           }
@@ -758,55 +817,67 @@ export class UIManager {
   }
 
   showZipModelSelect(pmxNames) {
+    if (this._zipModelSelectCancel) {
+      this._zipModelSelectCancel();
+    }
+
     return new Promise((resolve) => {
       const modal = document.getElementById("zip-model-select-modal");
       const listContainer = document.getElementById("modal-zip-model-list");
       const closeBtn = document.getElementById("close-zip-model-modal");
-      
+
+      if (!modal || !listContainer) {
+        resolve(null);
+        return;
+      }
+
+      let settled = false;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        this._zipModelSelectCancel = null;
+        modal.setAttribute("hidden", "");
+        if (closeBtn) closeBtn.onclick = null;
+        modal.onclick = null;
+        resolve(result);
+      };
+
+      this._zipModelSelectCancel = () => finish(null);
+
       listContainer.innerHTML = "";
-      
+
       pmxNames.forEach(name => {
         const item = document.createElement("div");
         item.className = "model-item";
-        
+
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "action-button";
         btn.style.width = "100%";
         btn.style.textAlign = "left";
         btn.textContent = name;
-        
-        btn.addEventListener("click", () => {
-          modal.setAttribute("hidden", "");
-          resolve(name);
-        });
-        
+
+        btn.addEventListener("click", () => finish(name));
+
         item.appendChild(btn);
         listContainer.appendChild(item);
       });
-      
-      const handleClose = () => {
-        modal.setAttribute("hidden", "");
-        resolve(null);
+
+      if (closeBtn) closeBtn.onclick = () => finish(null);
+      modal.onclick = (e) => {
+        if (e.target === modal) {
+          finish(null);
+        }
       };
-      
-      if (closeBtn) closeBtn.onclick = handleClose;
-      if (modal) {
-        modal.onclick = (e) => {
-          if (e.target === modal) {
-            handleClose();
-          }
-        };
-      }
-      
-      modal?.removeAttribute("hidden");
+
+      modal.removeAttribute("hidden");
     });
   }
 
   async handleModelLoad(files) {
     this.showLoading(true, "ファイルを展開・準備中...");
     this.setStatusText("アセットを解析中...");
-    
+
     try {
       let pmxName = null;
       const fileList = Array.from(files);
@@ -818,7 +889,7 @@ export class UIManager {
         this.mmdManager.addFiles(entries);
         const pmxEntries = entries.filter(e => e.name.toLowerCase().endsWith(".pmx"));
         if (pmxEntries.length === 0) throw new Error("ZIPの中に .pmx ファイルが見つかりません");
-        
+
         if (pmxEntries.length > 1) {
           this.showLoading(false);
           const selectedName = await this.showZipModelSelect(pmxEntries.map(e => e.name));
@@ -841,51 +912,10 @@ export class UIManager {
       this.setStatusText("モデルデータを読み込み中...");
       await this.mmdManager.loadModel(pmxName, zipFile ? zipFile.name : null);
 
-      // モデル名の表示と操作パネル有効化
-      if (this.loadedModelName) {
-        this.loadedModelName.textContent = pmxName;
-        this.loadedModelName.hidden = false;
-      }
-      if (this.motionInput) this.motionInput.disabled = false;
-      if (this.resetButton) this.resetButton.disabled = false;
-      if (this.overlayResetButton) this.overlayResetButton.disabled = false;
-
       this.updateDeployedModelsList();
+      this.updatePlaybackControls();
 
       this.setStatusText("モデルのロードが完了しました。モーションを選択してください。");
-    } catch (e) {
-      this.setStatusText(`エラー: ${e.message}`);
-      console.error(e);
-    } finally {
-      this.showLoading(false);
-    }
-  }
-
-  async handleMotionLoad(files) {
-    this.showLoading(true, "モーションを適用中...");
-    try {
-      const fileList = Array.from(files);
-      this.mmdManager.addFiles(fileList);
-
-      for (const file of fileList) {
-        if (file.name.toLowerCase().endsWith(".vmd")) {
-          const motionPath = file.webkitRelativePath || file.name;
-          this.setStatusText(`モーション ${file.name} を読み込み中...`);
-          await this.mmdManager.loadMotion(motionPath);
-        }
-      }
-
-      if (this.playPauseButton) this.playPauseButton.disabled = false;
-      if (this.overlayPlaybackButton) this.overlayPlaybackButton.disabled = false;
-      
-      this.setStatusText("モーションの適用が完了しました。再生ボタンを押してください。");
-
-      if (this.autoPlayOnMotionToggle && this.autoPlayOnMotionToggle.checked) {
-        if (!this.mmdManager.isPlaying) {
-          this.mmdManager.play();
-          this.setPlayButtonText("一時停止");
-        }
-      }
     } catch (e) {
       this.setStatusText(`エラー: ${e.message}`);
       console.error(e);
@@ -922,31 +952,25 @@ export class UIManager {
       this.setStatusText(`モーション ${file.name} を読み込み中...`);
       await this.mmdManager.loadMotion(motionPath, resolvedId);
 
-      if (this.playPauseButton) this.playPauseButton.disabled = false;
-      if (this.overlayPlaybackButton) this.overlayPlaybackButton.disabled = false;
-      if (this.resetButton) this.resetButton.disabled = false;
-      if (this.overlayResetButton) this.overlayResetButton.disabled = false;
-
       this.updateDeployedModelsList();
       this.setStatusText("モーションの適用が完了しました。再生ボタンを押してください。");
 
       if (this.autoPlayOnMotionToggle && this.autoPlayOnMotionToggle.checked) {
         if (!this.mmdManager.isPlaying) {
           this.mmdManager.play();
-          this.setPlayButtonText("一時停止");
         }
       }
+      this.updatePlaybackControls();
     } catch (e) {
       this.setStatusText(`エラー: ${e.message}`);
       console.error(e);
       this.updateDeployedModelsList();
+      this.updatePlaybackControls();
     } finally {
       this._motionApplyInFlight = false;
       this.showLoading(false);
     }
   }
-
-
 
   showLoading(show, text = "読み込み中...") {
     if (this.viewerLoading) {
@@ -963,7 +987,54 @@ export class UIManager {
   }
 
   setPlayButtonText(text) {
-    if (this.playPauseButton) this.playPauseButton.textContent = text;
+    if (!this.overlayPlaybackButton) return;
+    const isPause = text === "一時停止";
+    this.overlayPlaybackButton.setAttribute("aria-label", isPause ? "一時停止" : "再生");
+    this.overlayPlaybackButton.innerHTML = isPause ? PAUSE_ICON_SVG : PLAY_ICON_SVG;
+  }
+
+  updatePlaybackControls() {
+    const hasModels = Boolean(this.mmdManager && this.mmdManager.deployedModels.size > 0);
+    let hasMotion = false;
+    if (hasModels) {
+      for (const model of this.mmdManager.deployedModels.values()) {
+        if (model.motions && model.motions.size > 0) {
+          hasMotion = true;
+          break;
+        }
+      }
+      if (!hasMotion && this.mmdManager.activeCameraMotion) {
+        hasMotion = true;
+      }
+    }
+
+    if (this.overlayResetButton) {
+      this.overlayResetButton.disabled = !hasModels;
+    }
+    if (this.overlayPlaybackButton) {
+      this.overlayPlaybackButton.disabled = !hasMotion;
+    }
+
+    if (!hasMotion && this.mmdManager?.isPlaying) {
+      this.mmdManager.pause();
+    }
+    this.setPlayButtonText(this.mmdManager?.isPlaying && hasMotion ? "一時停止" : "再生");
+  }
+
+  _rebuildAudioIndex(files) {
+    this._audioByDirAndBase.clear();
+    this._audioByBase.clear();
+    for (const f of files || []) {
+      if (!AUDIO_FILE_RE.test(f.name)) continue;
+      const normalized = String(f.webkitRelativePath || f.name).replace(/\\/g, "/");
+      const lastSlash = normalized.lastIndexOf("/");
+      const dir = lastSlash !== -1 ? normalized.substring(0, lastSlash).toLowerCase() : "";
+      const base = this.getFileBaseName(normalized);
+      if (dir) {
+        this._audioByDirAndBase.add(`${dir}/${base}`);
+      }
+      this._audioByBase.add(base);
+    }
   }
 
   async handleAssetsDirectorySelected(files) {
@@ -971,6 +1042,7 @@ export class UIManager {
     try {
       const fileList = Array.from(files);
       this.assetsFiles = fileList;
+      this._rebuildAudioIndex(fileList);
       // MmdManagerにすべてのファイルを登録
       this.mmdManager.addFiles(fileList);
 
@@ -983,9 +1055,8 @@ export class UIManager {
         }
       }
 
-      // アセットモデルリストの更新（カメラモーションは無効化）
+      // アセットモデルリストの更新
       this.updateAssetsModelList(fileList);
-      // this.updateCameraMotionList(fileList);
 
       // 配置済みモデルのモーション一覧も最新のアセット内容に同期する
       if (this.mmdManager.deployedModels.size > 0) {
@@ -1018,19 +1089,9 @@ export class UIManager {
     pmxOrZipFiles.forEach(file => {
       const item = document.createElement("div");
       item.className = "model-entry";
-      item.style.display = "flex";
-      item.style.justifyContent = "space-between";
-      item.style.alignItems = "center";
-      item.style.padding = "4px 0";
 
       const span = document.createElement("span");
       span.textContent = file.name;
-      span.style.overflow = "hidden";
-      span.style.textOverflow = "ellipsis";
-      span.style.whiteSpace = "nowrap";
-      span.style.fontSize = "12px";
-      span.style.flex = "1";
-      span.style.marginRight = "8px";
 
       const addBtn = document.createElement("button");
       addBtn.textContent = "追加";
@@ -1116,43 +1177,35 @@ export class UIManager {
     return (dotIdx !== -1 ? fileNameOnly.substring(0, dotIdx) : fileNameOnly).toLowerCase();
   }
 
-  hasCompanionAudio(motionFileName) {
-    const base = this.getFileBaseName(motionFileName);
-    return (this.assetsFiles || []).some(f => {
-      const lower = f.name.toLowerCase();
-      if (!lower.endsWith(".wav") && !lower.endsWith(".mp3")) return false;
-      return this.getFileBaseName(f.name) === base;
-    });
+  hasCompanionAudio(motionFilePathOrName) {
+    const normalized = String(motionFilePathOrName).replace(/\\/g, "/");
+    const lastSlash = normalized.lastIndexOf("/");
+    const base = this.getFileBaseName(normalized);
+    if (lastSlash !== -1) {
+      const dir = normalized.substring(0, lastSlash).toLowerCase();
+      return this._audioByDirAndBase.has(`${dir}/${base}`);
+    }
+    return this._audioByBase.has(base);
   }
 
   formatMotionDisplayName(fileName) {
     const name = String(fileName).replace(/\\/g, "/");
     const lastSlash = name.lastIndexOf("/");
     const displayName = lastSlash !== -1 ? name.substring(lastSlash + 1) : name;
-    return this.hasCompanionAudio(displayName) ? `♪${displayName}` : displayName;
+    return this.hasCompanionAudio(name) ? `♪${displayName}` : displayName;
   }
 
   createMotionEntry(file, model) {
     const item = document.createElement("div");
     item.className = "motion-entry";
-    item.style.display = "flex";
-    item.style.justifyContent = "space-between";
-    item.style.alignItems = "center";
-    item.style.padding = "4px 0";
+
+    const motionPath = file.webkitRelativePath || file.name;
 
     const span = document.createElement("span");
-    span.textContent = this.formatMotionDisplayName(file.name);
-    span.style.overflow = "hidden";
-    span.style.textOverflow = "ellipsis";
-    span.style.whiteSpace = "nowrap";
-    span.style.fontSize = "10px";
-    span.style.color = "#c7d1dc";
-    span.style.flex = "1";
-    span.style.marginRight = "8px";
+    span.textContent = this.formatMotionDisplayName(motionPath);
 
     // クロージャ内の model オブジェクトは古くなることがあるため ID 文字列だけ保持する
     const targetModelId = model.id;
-    const motionPath = file.webkitRelativePath || file.name;
     const cleanMotionPath = motionPath.replace(/\\/g, "/").toLowerCase();
     let isApplied = false;
     let matchedKey = motionPath;
@@ -1193,6 +1246,7 @@ export class UIManager {
         }
         this.mmdManager.removeMotion(matchedKey, liveModelId);
         this.updateDeployedModelsList();
+        this.updatePlaybackControls();
         this.setStatusText("モーションを解除しました。");
       } else {
         await this.handleMotionLoadForModel(file, liveModelId);
@@ -1202,6 +1256,23 @@ export class UIManager {
     item.appendChild(span);
     item.appendChild(applyBtn);
     return item;
+  }
+
+  _updateActiveModelHighlight() {
+    if (!this.deployedModelsList) return;
+    const activeId = this.mmdManager?.activeModelId;
+    const containers = this.deployedModelsList.querySelectorAll(".deployed-model-container");
+    containers.forEach((container) => {
+      const isAct = container.dataset.modelId === activeId;
+      container.style.border = isAct ? "1px solid #7aa2d8" : "1px solid #44505d";
+      const radio = container.querySelector('input[type="radio"][name="active-deployed-model"]');
+      if (radio) radio.checked = isAct;
+      const titleSpan = container.querySelector(".deployed-model-title");
+      if (titleSpan) {
+        titleSpan.style.fontWeight = isAct ? "bold" : "normal";
+        titleSpan.style.color = isAct ? "#8fc7ff" : "#eef3f8";
+      }
+    });
   }
 
   updateDeployedModelsList() {
@@ -1298,14 +1369,14 @@ export class UIManager {
       radio.addEventListener("change", () => {
         if (radio.checked) {
           this.mmdManager.activeModelId = model.id;
-          this.updateDeployedModelsList();
-          this.syncMotionSelection();
+          this._updateActiveModelHighlight();
         }
       });
       leftSide.appendChild(radio);
 
       // モデル名
       const span = document.createElement("span");
+      span.className = "deployed-model-title";
       span.textContent = model.name;
       span.style.overflow = "hidden";
       span.style.textOverflow = "ellipsis";
@@ -1329,7 +1400,7 @@ export class UIManager {
       deleteBtn.addEventListener("click", () => {
         this.mmdManager.removeModel(model.id);
         this.updateDeployedModelsList();
-        this.syncMotionSelection();
+        this.updatePlaybackControls();
         this.setStatusText(`モデル「${model.name}」を削除しました。`);
       });
 
@@ -1385,7 +1456,7 @@ export class UIManager {
       const posZ = createNumInput(model.mesh.position.z, (val) => {
         this.mmdManager.setModelPosition(model.id, model.mesh.position.x, model.mesh.position.y, val);
       });
-      
+
       posRow.appendChild(posX);
       posRow.appendChild(posY);
       posRow.appendChild(posZ);
@@ -1403,23 +1474,13 @@ export class UIManager {
       rotRow.style.gap = "4px";
 
       // 現在の回転角 (Degrees) を取得
-      let rx = 0, ry = 0, rz = 0;
-      if (model.mesh.rotationQuaternion) {
-        const euler = model.mesh.rotationQuaternion.toEulerAngles();
-        rx = (euler.x * 180) / Math.PI;
-        ry = (euler.y * 180) / Math.PI;
-        rz = (euler.z * 180) / Math.PI;
-      } else {
-        rx = (model.mesh.rotation.x * 180) / Math.PI;
-        ry = (model.mesh.rotation.y * 180) / Math.PI;
-        rz = (model.mesh.rotation.z * 180) / Math.PI;
-      }
+      const [rx, ry, rz] = this._getMeshRotationDegrees(model.mesh);
 
       const updateRot = () => {
         this.mmdManager.setModelRotation(
-          model.id, 
-          parseFloat(rotX.value) || 0, 
-          parseFloat(rotY.value) || 0, 
+          model.id,
+          parseFloat(rotX.value) || 0,
+          parseFloat(rotY.value) || 0,
           parseFloat(rotZ.value) || 0
         );
       };
@@ -1545,8 +1606,13 @@ export class UIManager {
         });
       };
 
+      let motionFilterTimer = null;
       motionFilterInput.addEventListener("input", () => {
-        updateLocalMotionList(motionFilterInput.value);
+        if (motionFilterTimer !== null) clearTimeout(motionFilterTimer);
+        motionFilterTimer = setTimeout(() => {
+          motionFilterTimer = null;
+          updateLocalMotionList(motionFilterInput.value);
+        }, 150);
       });
 
       updateLocalMotionList();
@@ -1705,14 +1771,15 @@ export class UIManager {
 
 
 
-  async restoreSession() {
-    // 古いキャッシュがこのメソッドを呼び出す可能性があるため、スタブとして残し、
-    // 単にローディング表示を消す処理のみを行います。
-    this.showLoading(false);
-  }
-
   _getRenderingManager() {
     return this.engine?.renderingManager || null;
+  }
+
+  _setRangeUi(inputEl, valueEl, val, digits = 2) {
+    if (inputEl) inputEl.value = String(val);
+    if (valueEl) {
+      valueEl.textContent = digits === 0 ? String(Math.round(val)) : Number(val).toFixed(digits);
+    }
   }
 
   _initGraphicsControls() {
@@ -1765,93 +1832,98 @@ export class UIManager {
       this.graphicsQualitySelect.value = saved.qualityPreset || "auto";
       rm?.setQualityPreset(this.graphicsQualitySelect.value);
     }
-    if (this.graphicsKeywordPresetsToggle) {
-      this.graphicsKeywordPresetsToggle.checked = !!saved.keywordPresetsEnabled;
-      this.mmdManager.keywordPresetsEnabled = this.graphicsKeywordPresetsToggle.checked;
-      if (this.mmdManager._pbrMaterialBuilder) {
-        this.mmdManager._pbrMaterialBuilder.keywordPresetsEnabled = this.graphicsKeywordPresetsToggle.checked;
-      }
-    }
-    if (this.graphicsExposureInput) {
-      const exp = saved.exposure ?? rm?.settings?.exposure ?? 1.0;
-      this.graphicsExposureInput.value = exp;
-      if (this.graphicsExposureValue) this.graphicsExposureValue.textContent = Number(exp).toFixed(2);
-      rm?.setExposure(parseFloat(exp));
-    }
-    if (this.graphicsBloomToggle) {
-      this.graphicsBloomToggle.checked = !!saved.bloom;
-      rm?.setBloomEnabled(this.graphicsBloomToggle.checked);
-    }
-    if (this.graphicsFxaaToggle) {
-      this.graphicsFxaaToggle.checked = saved.fxaa !== false;
-      rm?.setFxaaEnabled(this.graphicsFxaaToggle.checked);
-    }
-    if (this.graphicsDofToggle) {
-      this.graphicsDofToggle.checked = !!saved.dof;
-      rm?.setDofEnabled(this.graphicsDofToggle.checked);
-    }
-    if (this.graphicsSharpenToggle) {
-      this.graphicsSharpenToggle.checked = !!saved.sharpen;
-      rm?.setSharpenEnabled(this.graphicsSharpenToggle.checked);
-    }
-    if (this.graphicsSsaoToggle) {
-      this.graphicsSsaoToggle.checked = !!saved.ssao;
-      rm?.setSsaoEnabled(this.graphicsSsaoToggle.checked);
-    }
-    if (this.graphicsIblToggle) {
-      this.graphicsIblToggle.checked = saved.ibl !== false;
-      rm?.setIblEnabled(this.graphicsIblToggle.checked);
-    }
-    if (this.graphicsIblIntensityInput) {
-      const ibl = saved.iblIntensity ?? 0.6;
-      this.graphicsIblIntensityInput.value = ibl;
-      if (this.graphicsIblIntensityValue) this.graphicsIblIntensityValue.textContent = Number(ibl).toFixed(2);
-      rm?.setIblIntensity(parseFloat(ibl));
-    }
 
     const s = rm?.settings || {};
-    if (this.graphicsKeyGizmoToggle) {
-      this.graphicsKeyGizmoToggle.checked = !!saved.keyLightGizmo;
-      rm?.setKeyLightGizmoVisible(this.graphicsKeyGizmoToggle.checked);
-    }
-    if (this.graphicsKeyAzimuthInput) {
-      const az = saved.keyAzimuth ?? s.keyAzimuth ?? 130;
-      this.graphicsKeyAzimuthInput.value = az;
-      if (this.graphicsKeyAzimuthValue) this.graphicsKeyAzimuthValue.textContent = String(Math.round(az));
-    }
-    if (this.graphicsKeyElevationInput) {
-      const el = saved.keyElevation ?? s.keyElevation ?? 55;
-      this.graphicsKeyElevationInput.value = el;
-      if (this.graphicsKeyElevationValue) this.graphicsKeyElevationValue.textContent = String(Math.round(el));
-    }
-    if (this.graphicsKeyAzimuthInput || this.graphicsKeyElevationInput) {
-      rm?.setKeyLightDirection(
-        parseFloat(this.graphicsKeyAzimuthInput?.value ?? 130),
-        parseFloat(this.graphicsKeyElevationInput?.value ?? 55)
-      );
-    }
-    if (this.graphicsKeyIntensityInput) {
-      const mul = saved.keyIntensityMul ?? s.keyIntensityMul ?? 1.0;
-      this.graphicsKeyIntensityInput.value = mul;
-      if (this.graphicsKeyIntensityValue) this.graphicsKeyIntensityValue.textContent = Number(mul).toFixed(2);
-      rm?.setKeyIntensityMul(parseFloat(mul));
-    }
-    if (this.graphicsShadowToggle) {
-      const shadowOn = saved.shadowEnabled !== false;
-      this.graphicsShadowToggle.checked = shadowOn;
-      rm?.setShadowEnabled(shadowOn);
-    }
-    if (this.graphicsShadowDarknessInput) {
-      const modeDefault = materialMode === "pbr" ? 0.75 : 0.35;
-      const darkness = saved.shadowDarkness ?? s.shadowDarkness ?? modeDefault;
-      this.graphicsShadowDarknessInput.value = darkness;
-      if (this.graphicsShadowDarknessValue) {
-        this.graphicsShadowDarknessValue.textContent = Number(darkness).toFixed(2);
-      }
-      rm?.setShadowDarkness(parseFloat(darkness));
-    }
+    const modeDefaultDarkness = materialMode === "pbr" ? 0.75 : 0.35;
+    this._applyGraphicsValuesToUiAndEngine({
+      keywordPresetsEnabled: !!saved.keywordPresetsEnabled,
+      exposure: saved.exposure ?? s.exposure ?? 1.0,
+      bloom: !!saved.bloom,
+      fxaa: saved.fxaa !== false,
+      dof: !!saved.dof,
+      sharpen: !!saved.sharpen,
+      ssao: !!saved.ssao,
+      ibl: saved.ibl !== false,
+      iblIntensity: saved.iblIntensity ?? 0.6,
+      keyLightGizmo: !!saved.keyLightGizmo,
+      keyAzimuth: saved.keyAzimuth ?? s.keyAzimuth ?? 130,
+      keyElevation: saved.keyElevation ?? s.keyElevation ?? 55,
+      keyIntensityMul: saved.keyIntensityMul ?? s.keyIntensityMul ?? 1.0,
+      shadowEnabled: saved.shadowEnabled !== false,
+      shadowDarkness: saved.shadowDarkness ?? s.shadowDarkness ?? modeDefaultDarkness
+    });
 
     this._syncGraphicsUiForMaterialMode(materialMode);
+  }
+
+  /**
+   * グラフィックス設定オブジェクトの各項目を UI とエンジンへ一括適用する。
+   * 未指定（undefined）の項目はスキップする。
+   */
+  _applyGraphicsValuesToUiAndEngine(g) {
+    const rm = this._getRenderingManager();
+
+    if (typeof g.keywordPresetsEnabled === "boolean") {
+      if (this.graphicsKeywordPresetsToggle) {
+        this.graphicsKeywordPresetsToggle.checked = g.keywordPresetsEnabled;
+      }
+      this.mmdManager.setKeywordPresetsEnabled(g.keywordPresetsEnabled);
+    }
+    if (typeof g.exposure === "number") {
+      this._setRangeUi(this.graphicsExposureInput, this.graphicsExposureValue, g.exposure, 2);
+      rm?.setExposure(g.exposure);
+    }
+    if (typeof g.bloom === "boolean") {
+      if (this.graphicsBloomToggle) this.graphicsBloomToggle.checked = g.bloom;
+      rm?.setBloomEnabled(g.bloom);
+    }
+    if (typeof g.fxaa === "boolean") {
+      if (this.graphicsFxaaToggle) this.graphicsFxaaToggle.checked = g.fxaa;
+      rm?.setFxaaEnabled(g.fxaa);
+    }
+    if (typeof g.dof === "boolean") {
+      if (this.graphicsDofToggle) this.graphicsDofToggle.checked = g.dof;
+      rm?.setDofEnabled(g.dof);
+    }
+    if (typeof g.sharpen === "boolean") {
+      if (this.graphicsSharpenToggle) this.graphicsSharpenToggle.checked = g.sharpen;
+      rm?.setSharpenEnabled(g.sharpen);
+    }
+    if (typeof g.ssao === "boolean") {
+      if (this.graphicsSsaoToggle) this.graphicsSsaoToggle.checked = g.ssao;
+      rm?.setSsaoEnabled(g.ssao);
+    }
+    if (typeof g.ibl === "boolean") {
+      if (this.graphicsIblToggle) this.graphicsIblToggle.checked = g.ibl;
+      rm?.setIblEnabled(g.ibl);
+    }
+    if (typeof g.iblIntensity === "number") {
+      this._setRangeUi(this.graphicsIblIntensityInput, this.graphicsIblIntensityValue, g.iblIntensity, 2);
+      rm?.setIblIntensity(g.iblIntensity);
+    }
+    if (typeof g.keyLightGizmo === "boolean") {
+      if (this.graphicsKeyGizmoToggle) this.graphicsKeyGizmoToggle.checked = g.keyLightGizmo;
+      rm?.setKeyLightGizmoVisible(g.keyLightGizmo);
+    }
+    if (typeof g.keyAzimuth === "number" || typeof g.keyElevation === "number") {
+      const az = g.keyAzimuth ?? parseFloat(this.graphicsKeyAzimuthInput?.value ?? 130);
+      const el = g.keyElevation ?? parseFloat(this.graphicsKeyElevationInput?.value ?? 55);
+      this._setRangeUi(this.graphicsKeyAzimuthInput, this.graphicsKeyAzimuthValue, az, 0);
+      this._setRangeUi(this.graphicsKeyElevationInput, this.graphicsKeyElevationValue, el, 0);
+      rm?.setKeyLightDirection(az, el);
+    }
+    if (typeof g.keyIntensityMul === "number") {
+      this._setRangeUi(this.graphicsKeyIntensityInput, this.graphicsKeyIntensityValue, g.keyIntensityMul, 2);
+      rm?.setKeyIntensityMul(g.keyIntensityMul);
+    }
+    if (typeof g.shadowEnabled === "boolean") {
+      if (this.graphicsShadowToggle) this.graphicsShadowToggle.checked = g.shadowEnabled;
+      rm?.setShadowEnabled(g.shadowEnabled);
+    }
+    if (typeof g.shadowDarkness === "number") {
+      this._setRangeUi(this.graphicsShadowDarknessInput, this.graphicsShadowDarknessValue, g.shadowDarkness, 2);
+      rm?.setShadowDarkness(g.shadowDarkness);
+    }
   }
 
   /**
@@ -1879,29 +1951,43 @@ export class UIManager {
     }
   }
 
-  /** モード切替後: エンジン（プリセット / スナップショット）を UI に反映 */
-  _syncPbrFxUiFromEngine() {
+  /** エンジン側の最新設定（プリセット適用後・モード切替後）を UI へ同期 */
+  _syncGraphicsUiFromEngine() {
     const rm = this._getRenderingManager();
-    if (!rm || rm.materialMode !== "pbr") return;
-    const s = rm.settings;
-    if (this.graphicsBloomToggle) this.graphicsBloomToggle.checked = !!s.bloom;
-    if (this.graphicsDofToggle) this.graphicsDofToggle.checked = !!s.dof;
-    if (this.graphicsSharpenToggle) this.graphicsSharpenToggle.checked = !!s.sharpen;
-    if (this.graphicsSsaoToggle) this.graphicsSsaoToggle.checked = !!s.ssao;
-    if (this.graphicsIblToggle) this.graphicsIblToggle.checked = s.ibl !== false;
-    if (this.graphicsIblIntensityInput && typeof s.iblIntensity === "number") {
-      this.graphicsIblIntensityInput.value = s.iblIntensity;
-      if (this.graphicsIblIntensityValue) {
-        this.graphicsIblIntensityValue.textContent = Number(s.iblIntensity).toFixed(2);
+    const s = rm?.settings;
+    if (!s) return;
+
+    if (typeof s.exposure === "number") {
+      this._setRangeUi(this.graphicsExposureInput, this.graphicsExposureValue, s.exposure, 2);
+    }
+    if (this.graphicsFxaaToggle && typeof s.fxaa === "boolean") {
+      this.graphicsFxaaToggle.checked = s.fxaa;
+    }
+    if (this.graphicsShadowToggle && typeof s.shadowEnabled === "boolean") {
+      this.graphicsShadowToggle.checked = s.shadowEnabled;
+    }
+    if (typeof s.shadowDarkness === "number") {
+      this._setRangeUi(this.graphicsShadowDarknessInput, this.graphicsShadowDarknessValue, s.shadowDarkness, 2);
+    }
+    if (rm.materialMode === "pbr") {
+      if (this.graphicsBloomToggle) this.graphicsBloomToggle.checked = !!s.bloom;
+      if (this.graphicsDofToggle) this.graphicsDofToggle.checked = !!s.dof;
+      if (this.graphicsSharpenToggle) this.graphicsSharpenToggle.checked = !!s.sharpen;
+      if (this.graphicsSsaoToggle) this.graphicsSsaoToggle.checked = !!s.ssao;
+      if (this.graphicsIblToggle) this.graphicsIblToggle.checked = s.ibl !== false;
+      if (typeof s.iblIntensity === "number") {
+        this._setRangeUi(this.graphicsIblIntensityInput, this.graphicsIblIntensityValue, s.iblIntensity, 2);
       }
     }
   }
 
   _setupGraphicsEvents() {
     const rm = () => this._getRenderingManager();
+    const persist = () => this._persistGraphicsSettings();
 
     this.graphicsQualitySelect?.addEventListener("change", () => {
       rm()?.setQualityPreset(this.graphicsQualitySelect.value);
+      this._syncGraphicsUiFromEngine();
       this._persistGraphicsSettings();
       this.setStatusText(`品質プリセット: ${this.graphicsQualitySelect.value}`);
     });
@@ -1915,10 +2001,7 @@ export class UIManager {
         this.updateDeployedModelsList();
         this._syncGraphicsUiForMaterialMode(mode);
         // モード切替で影の濃さ・PBR FX 既定が変わるので UI をエンジンに合わせる
-        this._syncShadowDarknessUiFromEngine();
-        if (mode === "pbr") {
-          this._syncPbrFxUiFromEngine();
-        }
+        this._syncGraphicsUiFromEngine();
         this._persistGraphicsSettings();
         this.setStatusText(`マテリアル: ${mode}`);
       } catch (e) {
@@ -1934,10 +2017,7 @@ export class UIManager {
 
     this.graphicsKeywordPresetsToggle?.addEventListener("change", () => {
       const enabled = this.graphicsKeywordPresetsToggle.checked;
-      this.mmdManager.keywordPresetsEnabled = enabled;
-      if (this.mmdManager._pbrMaterialBuilder) {
-        this.mmdManager._pbrMaterialBuilder.keywordPresetsEnabled = enabled;
-      }
+      this.mmdManager.setKeywordPresetsEnabled(enabled);
       this._persistGraphicsSettings();
       this.setStatusText(`キーワード質感プリセット: ${enabled ? "ON" : "OFF"}（次回PBRロードから反映）`);
     });
@@ -1946,8 +2026,8 @@ export class UIManager {
       const v = parseFloat(this.graphicsExposureInput.value);
       if (this.graphicsExposureValue) this.graphicsExposureValue.textContent = v.toFixed(2);
       rm()?.setExposure(v);
-      this._persistGraphicsSettings();
     });
+    this.graphicsExposureInput?.addEventListener("change", persist);
 
     this.graphicsBloomToggle?.addEventListener("change", () => {
       rm()?.setBloomEnabled(this.graphicsBloomToggle.checked);
@@ -1977,8 +2057,8 @@ export class UIManager {
       const v = parseFloat(this.graphicsIblIntensityInput.value);
       if (this.graphicsIblIntensityValue) this.graphicsIblIntensityValue.textContent = v.toFixed(2);
       rm()?.setIblIntensity(v);
-      this._persistGraphicsSettings();
     });
+    this.graphicsIblIntensityInput?.addEventListener("change", persist);
 
     this.graphicsKeyGizmoToggle?.addEventListener("change", () => {
       rm()?.setKeyLightGizmoVisible(this.graphicsKeyGizmoToggle.checked);
@@ -1991,17 +2071,18 @@ export class UIManager {
       if (this.graphicsKeyAzimuthValue) this.graphicsKeyAzimuthValue.textContent = String(Math.round(az));
       if (this.graphicsKeyElevationValue) this.graphicsKeyElevationValue.textContent = String(Math.round(el));
       rm()?.setKeyLightDirection(az, el);
-      this._persistGraphicsSettings();
     };
     this.graphicsKeyAzimuthInput?.addEventListener("input", syncKeyDir);
+    this.graphicsKeyAzimuthInput?.addEventListener("change", persist);
     this.graphicsKeyElevationInput?.addEventListener("input", syncKeyDir);
+    this.graphicsKeyElevationInput?.addEventListener("change", persist);
 
     this.graphicsKeyIntensityInput?.addEventListener("input", () => {
       const v = parseFloat(this.graphicsKeyIntensityInput.value);
       if (this.graphicsKeyIntensityValue) this.graphicsKeyIntensityValue.textContent = v.toFixed(2);
       rm()?.setKeyIntensityMul(v);
-      this._persistGraphicsSettings();
     });
+    this.graphicsKeyIntensityInput?.addEventListener("change", persist);
 
     this.graphicsShadowToggle?.addEventListener("change", () => {
       rm()?.setShadowEnabled(this.graphicsShadowToggle.checked);
@@ -2013,18 +2094,8 @@ export class UIManager {
       const v = parseFloat(this.graphicsShadowDarknessInput.value);
       if (this.graphicsShadowDarknessValue) this.graphicsShadowDarknessValue.textContent = v.toFixed(2);
       rm()?.setShadowDarkness(v);
-      this._persistGraphicsSettings();
     });
-  }
-
-  _syncShadowDarknessUiFromEngine() {
-    const rm = this._getRenderingManager();
-    const darkness = rm?.settings?.shadowDarkness;
-    if (typeof darkness !== "number" || !this.graphicsShadowDarknessInput) return;
-    this.graphicsShadowDarknessInput.value = darkness;
-    if (this.graphicsShadowDarknessValue) {
-      this.graphicsShadowDarknessValue.textContent = darkness.toFixed(2);
-    }
+    this.graphicsShadowDarknessInput?.addEventListener("change", persist);
   }
 
   _collectGraphicsSettings() {
@@ -2068,65 +2139,24 @@ export class UIManager {
       this.graphicsQualitySelect.value = graphics.qualityPreset;
       rm?.setQualityPreset(graphics.qualityPreset);
     }
-    if (typeof graphics.exposure === "number") {
-      if (this.graphicsExposureInput) this.graphicsExposureInput.value = graphics.exposure;
-      if (this.graphicsExposureValue) this.graphicsExposureValue.textContent = graphics.exposure.toFixed(2);
-      rm?.setExposure(graphics.exposure);
-    }
-    if (typeof graphics.bloom === "boolean") {
-      if (this.graphicsBloomToggle) this.graphicsBloomToggle.checked = graphics.bloom;
-      rm?.setBloomEnabled(graphics.bloom);
-    }
-    if (typeof graphics.fxaa === "boolean") {
-      if (this.graphicsFxaaToggle) this.graphicsFxaaToggle.checked = graphics.fxaa;
-      rm?.setFxaaEnabled(graphics.fxaa);
-    }
-    if (typeof graphics.dof === "boolean") {
-      if (this.graphicsDofToggle) this.graphicsDofToggle.checked = graphics.dof;
-      rm?.setDofEnabled(graphics.dof);
-    }
-    if (typeof graphics.sharpen === "boolean") {
-      if (this.graphicsSharpenToggle) this.graphicsSharpenToggle.checked = graphics.sharpen;
-      rm?.setSharpenEnabled(graphics.sharpen);
-    }
-    if (typeof graphics.ssao === "boolean") {
-      if (this.graphicsSsaoToggle) this.graphicsSsaoToggle.checked = graphics.ssao;
-      rm?.setSsaoEnabled(graphics.ssao);
-    }
-    if (typeof graphics.ibl === "boolean") {
-      if (this.graphicsIblToggle) this.graphicsIblToggle.checked = graphics.ibl;
-      rm?.setIblEnabled(graphics.ibl);
-    }
-    if (typeof graphics.iblIntensity === "number") {
-      if (this.graphicsIblIntensityInput) this.graphicsIblIntensityInput.value = graphics.iblIntensity;
-      if (this.graphicsIblIntensityValue) this.graphicsIblIntensityValue.textContent = graphics.iblIntensity.toFixed(2);
-      rm?.setIblIntensity(graphics.iblIntensity);
-    }
-    if (typeof graphics.keyLightGizmo === "boolean") {
-      if (this.graphicsKeyGizmoToggle) this.graphicsKeyGizmoToggle.checked = graphics.keyLightGizmo;
-      rm?.setKeyLightGizmoVisible(graphics.keyLightGizmo);
-    }
-    if (typeof graphics.keyAzimuth === "number" || typeof graphics.keyElevation === "number") {
-      const az = graphics.keyAzimuth ?? parseFloat(this.graphicsKeyAzimuthInput?.value ?? 130);
-      const el = graphics.keyElevation ?? parseFloat(this.graphicsKeyElevationInput?.value ?? 55);
-      if (this.graphicsKeyAzimuthInput) this.graphicsKeyAzimuthInput.value = az;
-      if (this.graphicsKeyAzimuthValue) this.graphicsKeyAzimuthValue.textContent = String(Math.round(az));
-      if (this.graphicsKeyElevationInput) this.graphicsKeyElevationInput.value = el;
-      if (this.graphicsKeyElevationValue) this.graphicsKeyElevationValue.textContent = String(Math.round(el));
-      rm?.setKeyLightDirection(az, el);
-    }
-    if (typeof graphics.keyIntensityMul === "number") {
-      if (this.graphicsKeyIntensityInput) this.graphicsKeyIntensityInput.value = graphics.keyIntensityMul;
-      if (this.graphicsKeyIntensityValue) this.graphicsKeyIntensityValue.textContent = graphics.keyIntensityMul.toFixed(2);
-      rm?.setKeyIntensityMul(graphics.keyIntensityMul);
-    }
-    if (typeof graphics.keywordPresetsEnabled === "boolean") {
-      if (this.graphicsKeywordPresetsToggle) this.graphicsKeywordPresetsToggle.checked = graphics.keywordPresetsEnabled;
-      this.mmdManager.keywordPresetsEnabled = graphics.keywordPresetsEnabled;
-      if (this.mmdManager._pbrMaterialBuilder) {
-        this.mmdManager._pbrMaterialBuilder.keywordPresetsEnabled = graphics.keywordPresetsEnabled;
-      }
-    }
+
+    // マテリアル切替前の項目を一括適用（shadowEnabled / shadowDarkness は切替後に適用）
+    this._applyGraphicsValuesToUiAndEngine({
+      exposure: graphics.exposure,
+      bloom: graphics.bloom,
+      fxaa: graphics.fxaa,
+      dof: graphics.dof,
+      sharpen: graphics.sharpen,
+      ssao: graphics.ssao,
+      ibl: graphics.ibl,
+      iblIntensity: graphics.iblIntensity,
+      keyLightGizmo: graphics.keyLightGizmo,
+      keyAzimuth: graphics.keyAzimuth,
+      keyElevation: graphics.keyElevation,
+      keyIntensityMul: graphics.keyIntensityMul,
+      keywordPresetsEnabled: graphics.keywordPresetsEnabled
+    });
+
     if (graphics.materialMode && graphics.materialMode !== this.mmdManager.materialMode) {
       if (this.graphicsMaterialSelect) this.graphicsMaterialSelect.value = graphics.materialMode;
       await this.mmdManager.switchMaterialMode(graphics.materialMode);
@@ -2138,39 +2168,18 @@ export class UIManager {
     if ((graphics.materialMode || this.mmdManager.materialMode) === "pbr") {
       this._applyPbrFxFromUi();
     }
-    if (typeof graphics.shadowEnabled === "boolean") {
-      if (this.graphicsShadowToggle) this.graphicsShadowToggle.checked = graphics.shadowEnabled;
-      rm?.setShadowEnabled(graphics.shadowEnabled);
-    }
-    // マテリアル切替が darkness をモード既定に戻すため、保存値は最後に適用する
-    if (typeof graphics.shadowDarkness === "number") {
-      if (this.graphicsShadowDarknessInput) this.graphicsShadowDarknessInput.value = graphics.shadowDarkness;
-      if (this.graphicsShadowDarknessValue) {
-        this.graphicsShadowDarknessValue.textContent = graphics.shadowDarkness.toFixed(2);
-      }
-      rm?.setShadowDarkness(graphics.shadowDarkness);
-    }
+    // マテリアル切替が darkness をモード既定に戻すため、影設定は最後に適用する
+    this._applyGraphicsValuesToUiAndEngine({
+      shadowEnabled: graphics.shadowEnabled,
+      shadowDarkness: graphics.shadowDarkness
+    });
     this._persistGraphicsSettings();
-  }
-
-  syncMotionSelection() {
-    // assets-motion elements have been removed. This is a stub method.
   }
 
   serializeCurrentScene() {
     const models = [];
     for (const model of this.mmdManager.deployedModels.values()) {
-      let rx = 0, ry = 0, rz = 0;
-      if (model.mesh.rotationQuaternion) {
-        const euler = model.mesh.rotationQuaternion.toEulerAngles();
-        rx = (euler.x * 180) / Math.PI;
-        ry = (euler.y * 180) / Math.PI;
-        rz = (euler.z * 180) / Math.PI;
-      } else {
-        rx = (model.mesh.rotation.x * 180) / Math.PI;
-        ry = (model.mesh.rotation.y * 180) / Math.PI;
-        rz = (model.mesh.rotation.z * 180) / Math.PI;
-      }
+      const [rx, ry, rz] = this._getMeshRotationDegrees(model.mesh);
 
       const morphs = {};
       const targets = this.mmdManager.getMorphTargets(model.id);
@@ -2244,6 +2253,7 @@ export class UIManager {
         const bEnabled = this.breastPhysicsToggle ? this.breastPhysicsToggle.checked : true;
         const bInertia = this.breastPhysicsInertiaInput ? parseFloat(this.breastPhysicsInertiaInput.value) : 1.0;
         this.mmdManager.updateBreastPhysicsSettings(bEnabled, bInertia);
+        this._persistSceneBaseSettings();
         if (settings.graphics) {
           await this._applyGraphicsSettings(settings.graphics);
         }
@@ -2328,30 +2338,16 @@ export class UIManager {
         }
       }
 
-      // 5. リスト等の更新
+      // 5. リスト・再生コントロールの更新
       this.updateDeployedModelsList();
-
-      // 再生ボタン、リセットボタンの有効化（モデルが復元された場合）
-      if (this.mmdManager.deployedModels.size > 0) {
-        if (this.resetButton) this.resetButton.disabled = false;
-        if (this.overlayResetButton) this.overlayResetButton.disabled = false;
-        let hasAnyMotion = false;
-        for (const model of this.mmdManager.deployedModels.values()) {
-          if (model.motions.size > 0) {
-            hasAnyMotion = true;
-            break;
-          }
-        }
-        if (hasAnyMotion || this.mmdManager.activeCameraMotion) {
-          if (this.playPauseButton) this.playPauseButton.disabled = false;
-          if (this.overlayPlaybackButton) this.overlayPlaybackButton.disabled = false;
-        }
-      }
+      this.updatePlaybackControls();
 
       this.setStatusText("シーンの復元が完了しました。");
     } catch (e) {
       console.error(e);
       this.setStatusText(`復元エラー: ${e.message}`);
+      this.updateDeployedModelsList();
+      this.updatePlaybackControls();
     } finally {
       this.showLoading(false);
     }
@@ -2361,29 +2357,20 @@ export class UIManager {
     if (!this.savedScenesList) return;
     this.savedScenesList.innerHTML = "";
 
-    const savedScenesJson = localStorage.getItem("webmmd-saved-scenes");
-    let savedScenes = [];
-    if (savedScenesJson) {
-      try {
-        savedScenes = JSON.parse(savedScenesJson);
-      } catch(e) {
-        savedScenes = [];
-      }
-    }
+    const savedScenes = this._loadSavedScenes();
 
     if (savedScenes.length === 0) {
       this.savedScenesList.innerHTML = `<p class="motion-empty" style="margin:0">保存されたシーンはありません。</p>`;
       return;
     }
 
-    savedScenes.forEach((scene, index) => {
+    savedScenes.forEach((scene) => {
       const item = document.createElement("div");
       item.className = "scene-entry";
       item.style.display = "flex";
       item.style.justifyContent = "space-between";
       item.style.alignItems = "center";
       item.style.padding = "6px 0";
-
 
       const nameSpan = document.createElement("span");
       nameSpan.textContent = scene.name;
@@ -2440,7 +2427,7 @@ export class UIManager {
         URL.revokeObjectURL(url);
       });
 
-      // 削除ボタン
+      // 削除ボタン（常に最新の localStorage から読み直して削除）
       const deleteBtn = document.createElement("button");
       deleteBtn.textContent = "削除";
       deleteBtn.className = "action-button";
@@ -2452,8 +2439,17 @@ export class UIManager {
       deleteBtn.style.borderColor = "#a64949";
       deleteBtn.addEventListener("click", () => {
         if (confirm(`シーン「${scene.name}」を削除しますか？`)) {
-          savedScenes.splice(index, 1);
-          localStorage.setItem("webmmd-saved-scenes", JSON.stringify(savedScenes));
+          const latestScenes = this._loadSavedScenes();
+          const targetIdx = latestScenes.findIndex(
+            s => s.name === scene.name && (scene.date === undefined || s.date === scene.date)
+          );
+          const idxToRemove = targetIdx !== -1
+            ? targetIdx
+            : latestScenes.findIndex(s => s.name === scene.name);
+          if (idxToRemove !== -1) {
+            latestScenes.splice(idxToRemove, 1);
+            localStorage.setItem(SAVED_SCENES_KEY, JSON.stringify(latestScenes));
+          }
           this.updateSavedScenesList();
           this.setStatusText(`シーン「${scene.name}」を削除しました。`);
         }
@@ -2629,13 +2625,13 @@ export class UIManager {
 
   enterPseudoFullscreen() {
     document.body.classList.add("pseudo-fullscreen");
-    this.fullscreenButton?.classList.add("is-active");
+    this.fullscreenButton?.classList.add("overlay-button--active");
     window.dispatchEvent(new Event("resize"));
   }
 
   exitPseudoFullscreen() {
     document.body.classList.remove("pseudo-fullscreen");
-    this.fullscreenButton?.classList.remove("is-active");
+    this.fullscreenButton?.classList.remove("overlay-button--active");
     window.dispatchEvent(new Event("resize"));
   }
 
@@ -2648,29 +2644,46 @@ export class UIManager {
       warn: console.warn,
       error: console.error
     };
+    this._originalConsole = originalConsole;
+
+    const formatArg = (arg) => {
+      if (arg instanceof Error) {
+        return arg.stack || arg.message || String(arg);
+      }
+      if (arg !== null && typeof arg === "object") {
+        try {
+          return JSON.stringify(arg);
+        } catch (_) {
+          return String(arg);
+        }
+      }
+      return String(arg);
+    };
+
+    const scheduleScroll = () => {
+      if (!this.consoleAutoscrollToggle?.checked || !this.consoleLogContainer) return;
+      if (this._consoleScrollRaf) return;
+      this._consoleScrollRaf = requestAnimationFrame(() => {
+        this._consoleScrollRaf = 0;
+        if (this.consoleAutoscrollToggle?.checked && this.consoleLogContainer) {
+          this.consoleLogContainer.scrollTop = this.consoleLogContainer.scrollHeight;
+        }
+      });
+    };
 
     const addLogToUI = (type, args) => {
       if (!this.consoleLogContainer) return;
 
-      const message = args.map(arg => {
-        if (typeof arg === "object") {
-          try {
-            return JSON.stringify(arg);
-          } catch (e) {
-            return String(arg);
-          }
-        }
-        return String(arg);
-      }).join(" ");
+      const message = args.map(formatArg).join(" ");
 
       const line = document.createElement("div");
       line.className = `console-log-line log-${type}`;
-      
+
       const now = new Date();
       const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}.${String(now.getMilliseconds()).padStart(3, '0')}`;
-      
+
       line.textContent = `[${timeStr}] ${message}`;
-      
+
       this.consoleLogContainer.appendChild(line);
 
       // 最大保持数を超えたら古いものを削除
@@ -2679,10 +2692,8 @@ export class UIManager {
         this.consoleLogContainer.removeChild(this.consoleLogContainer.firstChild);
       }
 
-      // 自動スクロール
-      if (this.consoleAutoscrollToggle && this.consoleAutoscrollToggle.checked) {
-        this.consoleLogContainer.scrollTop = this.consoleLogContainer.scrollHeight;
-      }
+      // 自動スクロール（rAF で1フレーム1回にバッチ化）
+      scheduleScroll();
     };
 
     console.log = (...args) => {
@@ -2706,12 +2717,15 @@ export class UIManager {
     };
 
     // windowの未ハンドルのエラーもキャプチャする
-    window.addEventListener("error", (event) => {
-      addLogToUI("error", [event.message]);
+    this._addGlobalListener(window, "error", (event) => {
+      addLogToUI("error", [event.error || event.message]);
     });
 
-    window.addEventListener("unhandledrejection", (event) => {
-      addLogToUI("error", [`Unhandled promise rejection: ${event.reason}`]);
+    this._addGlobalListener(window, "unhandledrejection", (event) => {
+      const reason = event.reason instanceof Error
+        ? (event.reason.stack || event.reason.message)
+        : event.reason;
+      addLogToUI("error", [`Unhandled promise rejection: ${reason}`]);
     });
 
     // クリアボタンのイベント
@@ -2727,7 +2741,7 @@ export class UIManager {
         const logLines = Array.from(this.consoleLogContainer.querySelectorAll(".console-log-line"))
           .map(line => line.textContent);
         const textToCopy = logLines.join("\n");
-        
+
         navigator.clipboard.writeText(textToCopy)
           .then(() => {
             const originalText = this.consoleCopyButton.textContent;
@@ -2746,57 +2760,91 @@ export class UIManager {
   resourceMonitorActive = false;
 
   startResourceMonitor() {
-    if (this.resourceMonitorActive) return;
-    this.resourceMonitorActive = true;
+    if (this._resourceMonitorTimer !== null) {
+      clearInterval(this._resourceMonitorTimer);
+      this._resourceMonitorTimer = null;
+    }
 
-    const hasMemoryApi = window.performance && window.performance.memory;
+    this.resourceMonitorActive = true;
+    this.engine?.setPerformanceMonitoringEnabled?.(true);
+
+    const hasMemoryApi = Boolean(window.performance && window.performance.memory);
     if (hasMemoryApi && this.monitorMemContainer) {
       this.monitorMemContainer.removeAttribute("hidden");
     }
 
-    let lastTime = performance.now();
-    let frameCount = 0;
-
-    const checkFps = () => {
+    const updateMonitor = () => {
       if (!this.resourceMonitorActive) return;
-      frameCount++;
-      const now = performance.now();
-      if (now - lastTime >= 1000) {
-        let fps = 0;
-        if (this.engine && this.engine.engine && typeof this.engine.engine.getFps === "function") {
-          fps = Math.round(this.engine.engine.getFps());
-        } else {
-          fps = Math.round((frameCount * 1000) / (now - lastTime));
-        }
 
-        if (this.monitorFps) {
-          this.monitorFps.textContent = fps;
-        }
-        frameCount = 0;
-        lastTime = now;
+      let fps = 0;
+      if (this.engine?.engine && typeof this.engine.engine.getFps === "function") {
+        fps = Math.round(this.engine.engine.getFps());
+      }
+      if (this.monitorFps) {
+        this.monitorFps.textContent = String(fps);
+      }
 
-        if (hasMemoryApi && this.monitorMem) {
-          const usedMem = (performance.memory.usedJSHeapSize / 1048576).toFixed(1);
-          this.monitorMem.textContent = usedMem;
-        }
+      if (hasMemoryApi && this.monitorMem) {
+        const usedMem = (performance.memory.usedJSHeapSize / 1048576).toFixed(1);
+        this.monitorMem.textContent = usedMem;
+      }
 
-        if (this.engine) {
-          if (this.monitorDraw && typeof this.engine.drawTime === "number") {
-            this.monitorDraw.textContent = this.engine.drawTime.toFixed(1);
-          }
-          if (this.monitorUpdate && typeof this.engine.updateTime === "number") {
-            this.monitorUpdate.textContent = this.engine.updateTime.toFixed(1);
-          }
+      if (this.engine) {
+        if (this.monitorDraw && typeof this.engine.drawTime === "number") {
+          this.monitorDraw.textContent = this.engine.drawTime.toFixed(1);
+        }
+        if (this.monitorUpdate && typeof this.engine.updateTime === "number") {
+          this.monitorUpdate.textContent = this.engine.updateTime.toFixed(1);
         }
       }
-      requestAnimationFrame(checkFps);
     };
 
-    requestAnimationFrame(checkFps);
+    updateMonitor();
+    this._resourceMonitorTimer = setInterval(updateMonitor, 1000);
   }
 
   stopResourceMonitor() {
     this.resourceMonitorActive = false;
+    if (this._resourceMonitorTimer !== null) {
+      clearInterval(this._resourceMonitorTimer);
+      this._resourceMonitorTimer = null;
+    }
+    this.engine?.setPerformanceMonitoringEnabled?.(false);
+  }
+
+  dispose() {
+    this.stopResourceMonitor();
+
+    if (this._zipModelSelectCancel) {
+      this._zipModelSelectCancel();
+    }
+
+    if (this._consoleScrollRaf) {
+      cancelAnimationFrame(this._consoleScrollRaf);
+      this._consoleScrollRaf = 0;
+    }
+
+    if (this._originalConsole) {
+      console.log = this._originalConsole.log;
+      console.info = this._originalConsole.info;
+      console.warn = this._originalConsole.warn;
+      console.error = this._originalConsole.error;
+      this._originalConsole = null;
+    }
+
+    if (this._assetsPathReconnectHandler && this.assetsPathDisplay) {
+      this.assetsPathDisplay.removeEventListener("click", this._assetsPathReconnectHandler);
+      this._assetsPathReconnectHandler = null;
+    }
+
+    for (const cleanup of this._disposables) {
+      try {
+        cleanup();
+      } catch (_) {
+        // ignore
+      }
+    }
+    this._disposables = [];
   }
 }
 

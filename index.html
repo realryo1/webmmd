@@ -1,5 +1,4 @@
 <!DOCTYPE html>
-<!-- saved from url=(0029)https://webmmd.pages.dev/ -->
 <html lang="ja">
 
 <head>
@@ -8,29 +7,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>webmmd</title>
   <meta name="theme-color" content="#0b1118">
-  <link rel="icon" href="/webmmd/icons/icon-192.svg" type="image/svg+xml">
+  <link rel="icon" href="./icons/icon-192.svg" type="image/svg+xml">
 </head>
 
 <body>
   <div id="app">
     <div class="app-shell">
       <aside class="sidebar">
-        <div hidden>
-          <header class="brand">
-            <h1>webmmd</h1>
-          </header>
-          <input class="file-input" type="file" multiple />
-          <span class="loaded-model-name"></span>
-          <span class="pending-load pending-model-load" hidden></span>
-          <span class="file-error file-error--model" hidden></span>
-          <input class="motion-input" type="file" multiple />
-          <span class="pending-load pending-motion-load" hidden></span>
-          <span class="file-error file-error--motion" hidden></span>
-          <input class="camera-motion-input" type="file" multiple />
-          <span class="pending-load pending-camera-motion-load" hidden></span>
-          <span class="file-error file-error--camera" hidden></span>
-          <input class="scene-input" type="file" accept=".yml,.yaml" hidden />
-        </div>
+        <input class="scene-input" type="file" accept=".yml,.yaml" hidden />
         <section class="panel" data-section-id="assets-path">
           <div class="panel-header">
             <h3>パス指定</h3>
@@ -60,7 +44,6 @@
             </div>
           </div>
         </section>
-        <!-- assets-motions section was removed -->
 
         <section class="panel" id="scene-panel" data-section-id="scene">
           <div class="panel-header">
@@ -309,6 +292,7 @@
             </div>
           </div>
         </section>
+        <p class="status" role="status" aria-live="polite"></p>
         <div class="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="左カラムの幅を調節" tabindex="0"></div>
       </aside>
       <main class="viewer" aria-label="PMX preview">
@@ -331,14 +315,6 @@
 
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <path d="M12 5a7 7 0 1 1-6.32 4H3l4-4 4 4H8.05A5 5 0 1 0 12 7V5Z"></path>
-            </svg>
-
-          </button>
-          <button class="overlay-button overlay-gyro-recalibrate-button" type="button" aria-label="視点リセット" disabled="">
-
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M12 4a8 8 0 0 1 7.45 5.05l-1.86.74A6 6 0 1 0 12 18v-3l5 4-5 4v-3A8 8 0 1 1 12 4Z"></path>
-              <path d="M11 11h2v2h-2v-2Z"></path>
             </svg>
 
           </button>
@@ -381,10 +357,10 @@
   <input id="assets-directory-input" type="file" multiple hidden webkitdirectory directory>
 
   <!-- モデル選択モーダル -->
-  <div id="model-select-modal" class="modal" hidden>
+  <div id="model-select-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="model-select-modal-title" hidden>
     <div class="modal-content">
       <div class="modal-header">
-        <h3>モデルの選択と追加</h3>
+        <h3 id="model-select-modal-title">モデルの選択と追加</h3>
         <button class="close-button" id="close-model-modal" aria-label="閉じる">&times;</button>
       </div>
       <div class="modal-body">
@@ -396,10 +372,10 @@
   </div>
 
   <!-- ZIP内モデル選択モーダル -->
-  <div id="zip-model-select-modal" class="modal" hidden>
+  <div id="zip-model-select-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="zip-model-select-modal-title" hidden>
     <div class="modal-content">
       <div class="modal-header">
-        <h3>ZIP内のモデル選択</h3>
+        <h3 id="zip-model-select-modal-title">ZIP内のモデル選択</h3>
         <button class="close-button" id="close-zip-model-modal" aria-label="閉じる">&times;</button>
       </div>
       <div class="modal-body">
@@ -410,42 +386,6 @@
     </div>
   </div>
 
-  <script>
-    document.addEventListener("DOMContentLoaded", () => {
-      const clearSwBtn = document.querySelector(".clear-service-worker-button");
-      clearSwBtn?.addEventListener("click", async () => {
-        if (confirm("アプリのキャッシュを強制更新してリロードしますか？\n\n※アセットフォルダやシーンなどのユーザーデータは削除されません。")) {
-          const spinner = document.querySelector(".viewer-loading");
-          if (spinner) {
-            spinner.removeAttribute("hidden");
-            const spinnerText = spinner.querySelector(".viewer-loading__text");
-            if (spinnerText) spinnerText.textContent = "キャッシュを強制クリア中...";
-          }
-          try {
-            if ("serviceWorker" in navigator) {
-              const registrations = await navigator.serviceWorker.getRegistrations();
-              for (const registration of registrations) {
-                await registration.unregister();
-              }
-            }
-            if ("caches" in window) {
-              const keys = await caches.keys();
-              for (const key of keys) {
-                await caches.delete(key);
-              }
-            }
-            window.location.reload(true);
-          } catch (err) {
-            console.error("Failed to clear service worker:", err);
-            alert("キャッシュのクリアに失敗しました: " + err.message);
-            if (spinner) {
-              spinner.setAttribute("hidden", "");
-            }
-          }
-        }
-      });
-    });
-  </script>
   <script type="module" src="/src/main.js"></script>
 </body>
 

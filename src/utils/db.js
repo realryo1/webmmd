@@ -19,20 +19,44 @@ export async function saveDirectoryHandle(handle) {
     const transaction = db.transaction("handles", "readwrite");
     const store = transaction.objectStore("handles");
     const request = store.put(handle, "assets-folder");
-    request.onsuccess = () => resolve();
-    request.onerror = () => reject(request.error);
+    transaction.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    transaction.onerror = () => {
+      db.close();
+      reject(transaction.error || request.error);
+    };
+    transaction.onabort = () => {
+      db.close();
+      reject(transaction.error || request.error || new Error("IndexedDB transaction aborted"));
+    };
   });
 }
 
 export async function getDirectoryHandle() {
   try {
     const db = await openDatabase();
-    return new Promise((resolve, reject) => {
+    return await new Promise((resolve, reject) => {
       const transaction = db.transaction("handles", "readonly");
       const store = transaction.objectStore("handles");
       const request = store.get("assets-folder");
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
+      let result = undefined;
+      request.onsuccess = () => {
+        result = request.result;
+      };
+      transaction.oncomplete = () => {
+        db.close();
+        resolve(result);
+      };
+      transaction.onerror = () => {
+        db.close();
+        reject(transaction.error || request.error);
+      };
+      transaction.onabort = () => {
+        db.close();
+        reject(transaction.error || request.error || new Error("IndexedDB transaction aborted"));
+      };
     });
   } catch (e) {
     console.error("IndexedDB get error:", e);
@@ -43,12 +67,22 @@ export async function getDirectoryHandle() {
 export async function clearDirectoryHandle() {
   try {
     const db = await openDatabase();
-    return new Promise((resolve, reject) => {
+    return await new Promise((resolve, reject) => {
       const transaction = db.transaction("handles", "readwrite");
       const store = transaction.objectStore("handles");
       const request = store.delete("assets-folder");
-      request.onsuccess = () => resolve();
-      request.onerror = () => reject(request.error);
+      transaction.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      transaction.onerror = () => {
+        db.close();
+        reject(transaction.error || request.error);
+      };
+      transaction.onabort = () => {
+        db.close();
+        reject(transaction.error || request.error || new Error("IndexedDB transaction aborted"));
+      };
     });
   } catch (e) {
     console.error("IndexedDB delete error:", e);

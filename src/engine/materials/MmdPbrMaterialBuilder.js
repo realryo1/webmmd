@@ -1,6 +1,25 @@
 import { Color3 } from "@babylonjs/core/Maths/math.color";
 import { PBRMaterialBuilder } from "babylon-mmd/esm/Loader/pbrMaterialBuilder";
 
+/** キーワード質感判定用定数（誤爆防止の除外ワード付き） */
+const METAL_KEYWORDS = [
+  "髪飾", "ヘアピン", "ヘアアクセ", "アクセ", "金具", "バックル", "ボタン", "チェーン", "リング",
+  "金属", "metal", "金", "銀", "鉄", "steel", "gold", "iron"
+];
+const METAL_EXCLUDE_KEYWORDS = [
+  "銀杏", "金髪", "銀髪", "金色", "銀色", "金目", "銀目"
+];
+const HAIR_KEYWORDS = ["髪", "ヘア", "hair", "まつ毛", "睫毛", "eyebrows", "eyelash"];
+const EYE_KEYWORDS = ["瞳", "eye", "白目", "眼"];
+const SKIN_KEYWORDS = ["肌", "skin", "顔", "face", "体", "body", "手", "足"];
+const SKIN_EXCLUDE_KEYWORDS = [
+  "手袋", "足袋", "本体", "立体", "全体", "筐体", "球体", "機体", "車体", "船体",
+  "手甲", "手錠", "足枷", "足輪", "手首飾", "足首飾"
+];
+const CLOTH_KEYWORDS = [
+  "服", "cloth", "衣装", "スカート", "skirt", "シャツ", "手袋", "足袋", "靴下", "タイツ"
+];
+
 /**
  * MMD 向け PBR マテリアルビルダー。
  *
@@ -40,7 +59,12 @@ export class MmdPbrMaterialBuilder extends PBRMaterialBuilder {
     if (alpha === 0) {
       for (let i = 0; i < meshes.length; ++i) {
         const mesh = meshes[i];
-        if (mesh.isVisible !== undefined) {
+        // MultiMaterial 等で他材質と共有されるメッシュ全体を非表示にしない
+        if (
+          mesh.isVisible !== undefined &&
+          mesh.material === material &&
+          !mesh.material?.subMaterials
+        ) {
           mesh.isVisible = false;
         }
       }
@@ -68,11 +92,16 @@ export class MmdPbrMaterialBuilder extends PBRMaterialBuilder {
     }
   }
 
-  /** 材質名が肌・顔系かどうか（小文字化して判定） */
+  /** 材質名が肌・顔系かどうか（小文字化して判定、誤爆ワードを除外） */
   _isSkinMaterial(materialInfo) {
     const name = (materialInfo.name || "").toLowerCase();
-    const skinKw = ["肌", "skin", "顔", "face", "体", "body", "手", "足"];
-    return skinKw.some((kw) => name.includes(kw));
+    if (SKIN_EXCLUDE_KEYWORDS.some((ex) => name.includes(ex))) return false;
+    return SKIN_KEYWORDS.some((kw) => name.includes(kw));
+  }
+
+  _isMetalMaterial(name) {
+    if (METAL_EXCLUDE_KEYWORDS.some((ex) => name.includes(ex))) return false;
+    return METAL_KEYWORDS.some((kw) => name.includes(kw));
   }
 
   /**
@@ -87,16 +116,18 @@ export class MmdPbrMaterialBuilder extends PBRMaterialBuilder {
 
   _applyKeywordPreset(material, materialInfo) {
     const name = (materialInfo.name || "").toLowerCase();
-    const hairKw = ["髪", "ヘア", "hair", "まつ毛", "睫毛", "eyebrows", "eyelash"];
-    const skinKw = ["肌", "skin", "顔", "face", "体", "body", "手", "足"];
-    const metalKw = ["金属", "metal", "金", "銀", "鉄", "steel", "gold", "iron"];
-    const clothKw = ["服", "cloth", "衣装", "スカート", "skirt", "シャツ"];
-    const eyeKw = ["瞳", "eye", "白目", "眼"];
 
-    if (hairKw.some((kw) => name.includes(kw))) {
+    // 髪飾り・ヘアピン等が髪より先に金属/アクセサリ扱いになるよう金属を最優先
+    if (this._isMetalMaterial(name)) {
+      material.metallic = 0.85;
+      material.roughness = Math.min(material.roughness, 0.35);
+    } else if (HAIR_KEYWORDS.some((kw) => name.includes(kw))) {
       material.roughness = Math.min(material.roughness, 0.45);
       material.metallic = 0.0;
-    } else if (skinKw.some((kw) => name.includes(kw))) {
+    } else if (EYE_KEYWORDS.some((kw) => name.includes(kw))) {
+      material.roughness = Math.min(material.roughness, 0.2);
+      material.metallic = 0.0;
+    } else if (this._isSkinMaterial(materialInfo)) {
       material.roughness = Math.max(material.roughness, 0.55);
       material.metallic = 0.0;
       if (material.subSurface) {
@@ -104,14 +135,8 @@ export class MmdPbrMaterialBuilder extends PBRMaterialBuilder {
         // 影側持ち上げを抑えるため translucency は控えめ
         material.subSurface.translucencyIntensity = 0.08;
       }
-    } else if (metalKw.some((kw) => name.includes(kw))) {
-      material.metallic = 0.85;
-      material.roughness = Math.min(material.roughness, 0.35);
-    } else if (clothKw.some((kw) => name.includes(kw))) {
+    } else if (CLOTH_KEYWORDS.some((kw) => name.includes(kw))) {
       material.roughness = Math.max(material.roughness, 0.7);
-      material.metallic = 0.0;
-    } else if (eyeKw.some((kw) => name.includes(kw))) {
-      material.roughness = Math.min(material.roughness, 0.2);
       material.metallic = 0.0;
     }
   }

@@ -48,9 +48,9 @@ export default defineConfig({
   },
   server: {
     allowedHosts: ['.ts.net'],
-    hmr: {
-      clientPort: 443
-    }
+    ...(process.env.TAILSCALE_HMR === '1'
+      ? { hmr: { clientPort: 443 } }
+      : {})
   },
   build: {
     assetsInlineLimit: 0,

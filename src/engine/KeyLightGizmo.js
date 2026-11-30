@@ -1,7 +1,7 @@
 import { Color3, Quaternion, Vector3 } from "@babylonjs/core/Maths/math";
+import { Mesh } from "@babylonjs/core/Meshes/mesh";
 import { MeshBuilder } from "@babylonjs/core/Meshes/meshBuilder";
 import { StandardMaterial } from "@babylonjs/core/Materials/standardMaterial";
-import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
 
 /** Unity の Directional Light ギズモに近い黄色 */
 const GIZMO_COLOR = new Color3(1.0, 0.92, 0.16);
@@ -21,7 +21,6 @@ export class KeyLightGizmo {
   _material = null;
   _visible = false;
   _built = false;
-  center = DEFAULT_CENTER.clone();
 
   constructor(scene) {
     this.scene = scene;
@@ -44,16 +43,11 @@ export class KeyLightGizmo {
   /**
    * @param {number} azimuthDeg 方位角（度）キーライトと同じ定義
    * @param {number} elevationDeg 高度（度）キーライトと同じ定義
-   * @param {Vector3} [center] 表示位置（既定: (0, 10, 0)）
    */
-  update(azimuthDeg, elevationDeg, center = null) {
+  update(azimuthDeg, elevationDeg) {
     if (!this._visible) return;
     this._ensureBuilt();
-
-    if (center) {
-      this.center.copyFrom(center);
-    }
-    this.root.position.copyFrom(this.center);
+    if (!this.root) return;
 
     // キーライト dir = (sin(az)cos(el), -sin(el), cos(az)cos(el)) にローカル +Z を一致
     // → RotationYawPitchRoll(az, el, 0)（特異点・Up切替なし）
@@ -70,25 +64,17 @@ export class KeyLightGizmo {
     this._built = true;
 
     this._material = new StandardMaterial("keyLightGizmoMat", this.scene);
-    this._material.diffuseColor = GIZMO_COLOR.clone();
     this._material.emissiveColor = GIZMO_COLOR.clone();
-    this._material.specularColor = new Color3(0, 0, 0);
     this._material.disableLighting = true;
     this._material.fogEnabled = false;
 
-    this.root = new TransformNode("keyLightGizmo", this.scene);
-    this.root.position.copyFrom(this.center);
-    this.root.rotationQuaternion = Quaternion.Identity();
-    this.root.setEnabled(this._visible);
-
+    const parts = [];
     const sun = MeshBuilder.CreateSphere(
       "keyLightGizmoSun",
       { diameter: 1.6, segments: 12 },
       this.scene
     );
-    sun.parent = this.root;
-    sun.material = this._material;
-    this._configureHelperMesh(sun);
+    parts.push(sun);
 
     const rayCount = 8;
     const ringRadius = 0.85;
@@ -99,28 +85,41 @@ export class KeyLightGizmo {
         { height: 3.2, diameter: 0.12, tessellation: 6 },
         this.scene
       );
-      ray.parent = this.root;
-      ray.material = this._material;
       // シリンダ既定 +Y → ローカル +Z（光の進行方向）へ
       ray.rotation.x = Math.PI / 2;
       ray.position.x = Math.cos(angle) * ringRadius;
       ray.position.y = Math.sin(angle) * ringRadius;
       ray.position.z = 2.4;
-      this._configureHelperMesh(ray);
+      parts.push(ray);
 
       const tip = MeshBuilder.CreateCylinder(
         `keyLightGizmoRayTip${i}`,
         { height: 0.55, diameterTop: 0, diameterBottom: 0.28, tessellation: 6 },
         this.scene
       );
-      tip.parent = this.root;
-      tip.material = this._material;
       tip.rotation.x = Math.PI / 2;
       tip.position.x = Math.cos(angle) * ringRadius;
       tip.position.y = Math.sin(angle) * ringRadius;
       tip.position.z = 4.3;
-      this._configureHelperMesh(tip);
+      parts.push(tip);
     }
+
+    // 17メッシュを1メッシュに統合し1ドローコール化
+    const merged = Mesh.MergeMeshes(parts, true, true, undefined, false, false);
+    if (!merged) {
+      for (const p of parts) {
+        if (!p.isDisposed?.()) p.dispose();
+      }
+      return;
+    }
+
+    merged.name = "keyLightGizmo";
+    merged.material = this._material;
+    merged.position.copyFrom(DEFAULT_CENTER);
+    merged.rotationQuaternion = Quaternion.Identity();
+    this._configureHelperMesh(merged);
+    merged.setEnabled(this._visible);
+    this.root = merged;
   }
 
   _configureHelperMesh(mesh) {

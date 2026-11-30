@@ -72,23 +72,28 @@ index.html
 ### グラフィックス強化（RenderingManager）
 
 - **マテリアル責務分離**:
-  - **Standard**（既定）: MMD トゥーン（`MmdStandardMaterialBuilder`、アウトライン無効）。品質プリセットは**解像度のみ**変更。Bloom / DoF / Sharpen / SSAO / IBL / MSAA は適用しない。影・rim は medium 相当で固定
-  - **PBR**: 品質プリセットが影・MSAA・Bloom 等を制御。IBL / SSAO / シネマティック FX あり。専用 UI は PBR 時のみ表示
+  - **Standard**（既定）: MMD トゥーン（`MmdStandardMaterialBuilder`、アウトライン無効）。品質プリセットでは**解像度も含め固定**（`pixelRatio = 1` 固定、影・rim は `STANDARD_BASELINE` 固定）。Bloom / DoF / Sharpen / SSAO / IBL / MSAA は適用しない
+  - **PBR**: 品質プリセットが解像度・影・MSAA・Bloom 等を制御（露出設定は維持）。IBL / SSAO / シネマティック FX あり。専用 UI は PBR 時のみ表示
 - **品質プリセット**: auto / low / medium / high / ultra（端末スコア + 実測 FPS）。PBR 時は解像度・シャドウ解像度もプリセットに一本化（個別 UI 廃止）
-- **影**: 低〜中は ShadowGenerator+PCF、高以上は CascadedShadowGenerator（numCascades=2）。**影 ON/OFF** は Standard / PBR 共通トグル（品質プリセットでは上書きしない）。濃さは UI 調整可（Standard 0.35 / PBR 0.75 既定）。**PBR では濃さに応じ hemi/fill/rim/ambient/IBL も連動減衰**（影内白飛び軽減）。モデルはロード時にキャスタ登録。フラスタム絞り込み + forceBackFacesOnly
-- **ポストFX**: DefaultRenderingPipeline。FXAA は両モード。Bloom / MSAA / DoF / シャープネスは **PBR のみ**
+- **影**: 低〜中は ShadowGenerator+PCF、高以上は CascadedShadowGenerator（`numCascades=2`, `autoCalcDepthBounds=true`）。**影 ON/OFF** は Standard / PBR 共通トグル（品質プリセットでは上書きしない）。濃さは UI 調整可（Standard 0.35 / PBR 0.75 既定、`ShadowGenerator.setDarkness(1 - darkness)` で反転適用）。**PBR では濃さに応じ hemi/fill/rim/ambient/IBL も連動減衰**（影内白飛び軽減）。モデルはロード時にキャスタ登録（`alpha <= 0.01` のみ除外）。フラスタム絞り込み + forceBackFacesOnly
+- **ポストFX**: DefaultRenderingPipeline。FXAA は両モード。Bloom / MSAA / DoF / シャープネスは **PBR のみ**。`MmdCamera` 切替時は `setActiveCamera` によりパイプラインおよび SSAO2 をアクティブカメラへ追従
 - **SSAO2**: デスクトップ・medium以上 + PBR で有効。medium 以上で既定 ON（モデルの影感を補完）
-- **IBL**: `public/env/*.env` があれば `CreateFromPrefilteredData`、無ければ 128px キューブ生成。既定強度 0.55。**PBR のみ**適用（実効強度は影の濃さでさらに減衰）
+- **IBL**: `public/env/*.env` があれば `CreateFromPrefilteredData`、無ければ 128px キューブ生成（`[+X, -X, +Y, -Y, +Z, -Z]`）。既定強度 0.55。**PBR のみ**適用（実効強度は影の濃さでさらに減衰）
 - **マテリアル切替**: 専用スナップショットで再ロード（YAML往復なし）。PBR FX 設定はモード離脱時にスナップショット退避
-- **PBR 照明最適化**: ambient / contrast / shadowDarkness 連動埋め光減衰 / キー主体のライト比 / マテリアル environmentIntensity≈0.42（肌材はさらに抑制）を影コントラスト優先で調整
+- **PBR 照明最適化**: ambient / contrast（`+0.2`、最低 `1.15`） / shadowDarkness 連動埋め光減衰 / キー主体のライト比 / マテリアル environmentIntensity≈0.42（肌材はさらに抑制）を影コントラスト優先で調整
 - **キーライトギズモ**: シーン中央に Unity 風の向き表示（黄球 + 平行レイ）。グラフィックスパネルで ON/OFF、`webmmd-graphics-settings` に永続化
-- **XR**: 入場時に SSAO / Bloom / DoF / シャープネス / CSM を OFF
+- **XR**: 入場時に SSAO / Bloom / DoF / シャープネス / CSM を OFF、退場時に退避したユーザー設定を復元。WebXR コントローラーメッシュは外部 CDN 取得を無効化（オフライン動作・完全 CDN 排除）
+
+### パフォーマンス・UI・バンドル最適化
+
+- **バンドル最適化**: `@babylonjs/core` のサブパスインポート化によるツリーシェイク適用
+- **UI 改善**: ステータス表示の整理、モーダル表示・操作の最適化
 
 ### データ永続化
 
 | ストレージ | キー | 内容 |
 |---|---|---|
-| IndexedDB | `webmmd-assets-db` | アセットフォルダハンドル |
+| IndexedDB | `webmmd-assets-db` | アセットフォルダハンドル（トランザクション完了/エラー時に確実に接続クローズ） |
 | localStorage | `webmmd-graphics-settings` | 品質・マテリアル・Bloom/IBL・影 ON/OFF・影の濃さ 等 |
 | localStorage | 既存キー群 | FPS制限、物理無効、パネル状態など |
 
@@ -99,4 +104,3 @@ index.html
 - **PBR**: マテリアルモーフ非対応。sphere / toon マップは v1 で無効。
 - **IBL**: 同梱 `.env` が無い場合は簡易フォールバック（prefiltered ではない）。`public/env/studio.env` を置くと品質向上。
 - **胸物理の慣性スライダー**: ランタイムは transformNode の `physicsBody` を走査して damping/gravity を調整。必要に応じて物理再初期化で近似。
-- **ジャイロ再キャリブ**: `#overlay-gyro-recalibrate-button` は未配線。

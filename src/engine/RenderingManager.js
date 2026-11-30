@@ -1,4 +1,5 @@
 import { Color3, Vector3 } from "@babylonjs/core/Maths/math";
+import { Constants } from "@babylonjs/core/Engines/constants";
 import { HemisphericLight } from "@babylonjs/core/Lights/hemisphericLight";
 import { DirectionalLight } from "@babylonjs/core/Lights/directionalLight";
 import { ShadowGenerator } from "@babylonjs/core/Lights/Shadows/shadowGenerator";
@@ -10,10 +11,11 @@ import { RawCubeTexture } from "@babylonjs/core/Materials/Textures/rawCubeTextur
 import { Texture } from "@babylonjs/core/Materials/Textures/texture";
 import { KeyLightGizmo } from "./KeyLightGizmo.js";
 
+const VALID_QUALITY_PRESETS = new Set(["auto", "low", "medium", "high", "ultra"]);
+
 const QUALITY_PRESETS = {
   low: {
     pixelRatio: 1,
-    shadowEnabled: false,
     shadowMapSize: 512,
     useCascadedShadows: false,
     rimLight: false,
@@ -21,12 +23,10 @@ const QUALITY_PRESETS = {
     fxaa: true,
     msaa: 0,
     sharpen: false,
-    ssao: false,
-    exposure: 1.0
+    ssao: false
   },
   medium: {
     pixelRatio: 1,
-    shadowEnabled: true,
     shadowMapSize: 1024,
     useCascadedShadows: false,
     rimLight: true,
@@ -35,12 +35,10 @@ const QUALITY_PRESETS = {
     msaa: 0,
     sharpen: false,
     // PBR 時のセルフ影感を補う（_syncSsao 側で PBR+デスクトップのみ有効）
-    ssao: true,
-    exposure: 1.0
+    ssao: true
   },
   high: {
     pixelRatio: 1.5,
-    shadowEnabled: true,
     shadowMapSize: 2048,
     useCascadedShadows: true,
     rimLight: true,
@@ -48,12 +46,10 @@ const QUALITY_PRESETS = {
     fxaa: true,
     msaa: 2,
     sharpen: true,
-    ssao: true,
-    exposure: 1.0
+    ssao: true
   },
   ultra: {
     pixelRatio: 2,
-    shadowEnabled: true,
     shadowMapSize: 2048,
     useCascadedShadows: true,
     rimLight: true,
@@ -61,8 +57,7 @@ const QUALITY_PRESETS = {
     fxaa: true,
     msaa: 4,
     sharpen: true,
-    ssao: true,
-    exposure: 1.0
+    ssao: true
   }
 };
 
@@ -172,14 +167,19 @@ export class RenderingManager {
 
   _envTexture = null;
   _fallbackEnvTexture = null;
+  _iblLoadingPromise = null;
+  _missingIblUrls = new Set();
   _savedContrast = 1.0;
   _deviceScore = 0;
   _fpsSamples = [];
   _autoObserver = null;
-  _casters = new Set();
+  _casters = new Map();
   _keyLightGizmo = null;
   /** PBR→Standard 切替時に退避し、PBR 復帰で復元する FX 設定 */
   _pbrFxSnapshot = null;
+  /** XR 入場前に退避し、XR 離脱時に復元するユーザー設定 */
+  _xrSnapshot = null;
+  _disposed = false;
 
   constructor(engine, scene, camera) {
     this.engine = engine;
@@ -188,10 +188,56 @@ export class RenderingManager {
     this._deviceScore = this._scoreDevice();
   }
 
+  get activeCamera() {
+    return this.camera;
+  }
+
+  /**
+   * アクティブカメラ切替時に呼び出し、ポストプロセスと SSAO を新カメラへアタッチする。
+   * @param {import("@babylonjs/core/Cameras/camera").Camera} camera
+   */
+  setActiveCamera(camera) {
+    if (!camera || camera === this.camera) return;
+    const prevCamera = this.camera;
+    this.camera = camera;
+
+    if (this.pipeline) {
+      if (typeof this.pipeline.addCamera === "function") {
+        this.pipeline.addCamera(camera);
+        if (prevCamera && typeof this.pipeline.removeCamera === "function") {
+          this.pipeline.removeCamera(prevCamera);
+        }
+      } else if (this.scene?.postProcessRenderPipelineManager) {
+        const mgr = this.scene.postProcessRenderPipelineManager;
+        mgr.attachCamerasToRenderPipeline(this.pipeline.name, camera);
+        if (prevCamera) {
+          mgr.detachCamerasFromRenderPipeline(this.pipeline.name, prevCamera);
+        }
+      }
+    }
+
+    // SSAO2 はカメラ切替時に破棄し、新カメラに対して再生成する
+    if (this.ssaoPipeline) {
+      this.ssaoPipeline.dispose();
+      this.ssaoPipeline = null;
+    }
+    if (this.pipeline) {
+      this._syncPipelineFromSettings();
+    }
+  }
+
   /**
    * エンジン初期化直後に呼ぶ。ライト・影・ポストFX・IBL を構築する。
    */
   initialize() {
+    this._disposed = false;
+
+    // 再初期化時の残存リソースを整理
+    if (this._keyLightGizmo) {
+      this._keyLightGizmo.dispose();
+      this._keyLightGizmo = null;
+    }
+
     // MMD 互換: ambient は 0.5 が仕様。ライト過剰と重ねると白飛びするので光量は控えめに。
     this.scene.ambientColor = new Color3(0.5, 0.5, 0.5);
 
@@ -206,7 +252,7 @@ export class RenderingManager {
     this.hemiLight.specular = new Color3(0, 0, 0);
 
     // キーライト（主光源・影キャスタ）— 方位/高度は settings から適用
-    this.keyLight = new DirectionalLight("dirLight", new Vector3(-0.6, -1.2, 0.5), this.scene);
+    this.keyLight = new DirectionalLight("dirLight", Vector3.Down(), this.scene);
     // MMD は IK 等で AABB が巨大化しやすく、autoUpdateExtends だと影解像度が落ちて
     // セルフシャドウが消える。手動フラスタム + Z 自動計算で近傍精度を確保する。
     this.keyLight.shadowMinZ = 0.5;
@@ -229,14 +275,10 @@ export class RenderingManager {
     this.rimLight.position = new Vector3(-5, 12, 25);
     this.rimLight.shadowEnabled = false;
 
-    this._syncLightingForMaterialMode();
-
-    this._rebuildShadowGenerator();
     this._setupImageProcessing();
-    this._ensurePipeline();
     this._loadIblAsync();
 
-    // auto プリセット初期適用
+    // プリセット初期適用（影生成器・パイプライン・照明・IBL を一括構築）
     this.setQualityPreset(this.qualityPreset);
   }
 
@@ -281,9 +323,16 @@ export class RenderingManager {
 
   _resolveAutoQuality() {
     const score = this._deviceScore;
-    const avgFps = this._fpsSamples.length
-      ? this._fpsSamples.reduce((a, b) => a + b, 0) / this._fpsSamples.length
-      : 60;
+    // 初回起動時など FPS サンプルが無い間は端末スコアのみで判定（高Hzモニタで強制 low になるのを防止）
+    if (this._fpsSamples.length === 0) {
+      if (score < 30) return "low";
+      if (score < 50) return "medium";
+      if (score < 75) return "high";
+      return "ultra";
+    }
+
+    const avgFps =
+      this._fpsSamples.reduce((a, b) => a + b, 0) / this._fpsSamples.length;
     // 60Hz 前提の絶対閾値だと 144Hz で 72fps（半レート）でも ultra のままになる。
     // リフレッシュ比で判定し、半レート落ちを品質低下のトリガにする。
     const refresh = this._getTargetRefreshRate();
@@ -314,7 +363,11 @@ export class RenderingManager {
   }
 
   setQualityPreset(preset) {
-    this.qualityPreset = preset || "auto";
+    const normalized =
+      typeof preset === "string" && VALID_QUALITY_PRESETS.has(preset)
+        ? preset
+        : "auto";
+    this.qualityPreset = normalized;
 
     if (this._autoObserver) {
       this.scene.onAfterRenderObservable.remove(this._autoObserver);
@@ -325,6 +378,8 @@ export class RenderingManager {
       this.resolvedQuality = this._resolveAutoQuality();
       let frameCount = 0;
       this._autoObserver = this.scene.onAfterRenderObservable.add(() => {
+        // Standard モードは品質プリセット非依存のため auto 品質再適用を行わない
+        if (this.materialMode === "standard") return;
         frameCount++;
         if (frameCount % 30 !== 0) return;
         const fps = this.engine.getFps?.() || 60;
@@ -354,32 +409,37 @@ export class RenderingManager {
       return;
     }
 
-    // 影 ON/OFF はユーザー UI が管理（品質プリセットで上書きしない）
-    const keepShadow = this.settings.shadowEnabled;
-
+    // settings スキーマ内の対象キーのみ明示的にコピー（exposure / shadowEnabled は保持、pixelRatio 等は混入させない）
+    this.settings.shadowMapSize = cfg.shadowMapSize;
+    this.settings.rimLight = !!cfg.rimLight;
+    this.settings.fxaa = !!cfg.fxaa;
     if (this.xrMode) {
-      // XR 中は重い効果を強制OFF（後で setXrMode でも再適用）
-      // DoF は手動トグル専用のため上書きしない（パイプライン側で XR 中は無効化）
-      Object.assign(this.settings, {
-        ...cfg,
-        bloom: false,
-        sharpen: false,
-        ssao: false,
-        useCascadedShadows: false,
-        msaa: 0
-      });
+      // XR 中は重い効果を強制OFF（DoF は手動トグル専用のため上書きしない）
+      this.settings.useCascadedShadows = false;
+      this.settings.bloom = false;
+      this.settings.msaa = 0;
+      this.settings.sharpen = false;
+      this.settings.ssao = false;
     } else {
-      Object.assign(this.settings, cfg);
+      this.settings.useCascadedShadows = !!cfg.useCascadedShadows;
+      this.settings.bloom = !!cfg.bloom;
+      this.settings.msaa = cfg.msaa || 0;
+      this.settings.sharpen = !!cfg.sharpen;
+      this.settings.ssao = !!cfg.ssao;
     }
-    this.settings.shadowEnabled = keepShadow;
 
+    this._applyCurrentPbrSettings(cfg);
+  }
+
+  /** 現在の this.settings を PBR モードの各種サブシステムへ一括反映（1回のみ適用） */
+  _applyCurrentPbrSettings(cfg) {
     this._applyPixelRatio(cfg);
 
     if (this.rimLight) {
       this.rimLight.setEnabled(!!this.settings.rimLight && !this.xrMode);
     }
 
-    this.setShadowEnabled(keepShadow);
+    this.setShadowEnabled(this.settings.shadowEnabled);
     this._setShadowResolution(this.settings.shadowMapSize);
     this._syncShadowFilteringForMode();
     this._syncShadowRefreshRate();
@@ -485,7 +545,9 @@ export class RenderingManager {
   }
 
   setKeyIntensityMul(mul) {
-    this.settings.keyIntensityMul = Math.max(0, Math.min(3, mul));
+    const v = Number(mul);
+    if (!Number.isFinite(v)) return;
+    this.settings.keyIntensityMul = Math.max(0, Math.min(3, v));
     this._syncLightingForMaterialMode();
   }
 
@@ -498,10 +560,6 @@ export class RenderingManager {
     if (visible) {
       this._updateKeyLightGizmo();
     }
-  }
-
-  getKeyLightGizmoVisible() {
-    return !!this._keyLightGizmo?.visible;
   }
 
   _updateKeyLightGizmo() {
@@ -539,8 +597,13 @@ export class RenderingManager {
       this.materialMode === "standard" && this._isMobile() ? 2 : 1;
   }
 
+  /** Babylon.js の IShadowGenerator.setDarkness は 0=真っ黒〜1=影無しのため反転して渡す */
+  _toBabylonShadowDarkness(darkness) {
+    return 1 - Math.max(0, Math.min(1, darkness));
+  }
+
   _rebuildShadowGenerator() {
-    const casters = [...this._casters];
+    const casterEntries = [...this._casters.entries()];
     if (this.shadowGenerator) {
       this.shadowGenerator.dispose();
       this.shadowGenerator = null;
@@ -557,6 +620,7 @@ export class RenderingManager {
       typeof this.settings.shadowDarkness === "number"
         ? this.settings.shadowDarkness
         : SHADOW_DARKNESS_STANDARD;
+    const babylonDarkness = this._toBabylonShadowDarkness(darkness);
 
     if (useCsm) {
       const csm = new CascadedShadowGenerator(size, this.keyLight);
@@ -571,7 +635,7 @@ export class RenderingManager {
       csm.forceBackFacesOnly = true;
       csm.usePercentageCloserFiltering = true;
       csm.filteringQuality = this._shadowFilteringQuality();
-      csm.setDarkness(darkness);
+      csm.setDarkness(babylonDarkness);
       this.shadowGenerator = csm;
     } else {
       const sg = new ShadowGenerator(size, this.keyLight);
@@ -581,21 +645,21 @@ export class RenderingManager {
       sg.normalBias = 0.003;
       sg.transparencyShadow = true;
       sg.forceBackFacesOnly = true;
-      sg.setDarkness(darkness);
+      sg.setDarkness(babylonDarkness);
       this.shadowGenerator = sg;
     }
 
     this.keyLight.shadowEnabled = !!this.settings.shadowEnabled;
-    this._reapplyCasters(casters);
+    this._reapplyCasters(casterEntries);
     this._fitShadowFrustumToCasters();
     this._syncShadowRefreshRate();
   }
 
-  _reapplyCasters(casters = [...this._casters]) {
+  _reapplyCasters(casterEntries = [...this._casters.entries()]) {
     if (!this.shadowGenerator || !this.settings.shadowEnabled) return;
-    for (const mesh of casters) {
+    for (const [mesh, includeDescendants] of casterEntries) {
       if (mesh && !mesh.isDisposed?.()) {
-        this._registerCasterMeshes(mesh, true);
+        this._registerCasterMeshes(mesh, includeDescendants);
       }
     }
   }
@@ -621,7 +685,7 @@ export class RenderingManager {
     if (Number.isNaN(next)) return;
     this.settings.shadowDarkness = next;
     if (this.shadowGenerator && typeof this.shadowGenerator.setDarkness === "function") {
-      this.shadowGenerator.setDarkness(next);
+      this.shadowGenerator.setDarkness(this._toBabylonShadowDarkness(next));
     }
     // PBR: 埋め光・IBL も連動減衰（Standard では倍率 1 のまま）
     this._syncLightingForMaterialMode();
@@ -650,6 +714,9 @@ export class RenderingManager {
 
     const shadowMap = this.shadowGenerator.getShadowMap?.();
     if (shadowMap && typeof shadowMap.resize === "function") {
+      const currentSize = shadowMap.getSize?.();
+      const curWidth = typeof currentSize === "number" ? currentSize : currentSize?.width;
+      if (curWidth === next) return;
       shadowMap.resize(next);
     } else {
       this._rebuildShadowGenerator();
@@ -658,13 +725,14 @@ export class RenderingManager {
 
   addShadowCaster(mesh, includeDescendants = true) {
     if (!mesh) return;
-    this._casters.add(mesh);
+    const include = !!includeDescendants;
+    this._casters.set(mesh, include);
     if (!this.shadowGenerator) {
       this._rebuildShadowGenerator();
       return;
     }
     if (!this.settings.shadowEnabled) return;
-    this._registerCasterMeshes(mesh, includeDescendants);
+    this._registerCasterMeshes(mesh, include);
     this._fitShadowFrustumToCasters();
   }
 
@@ -682,11 +750,12 @@ export class RenderingManager {
     let maxZ = -Infinity;
     let any = false;
 
-    for (const root of this._casters) {
+    for (const [root, includeDescendants] of this._casters) {
       if (!root || root.isDisposed?.()) continue;
-      const meshes = root.getChildMeshes
-        ? [root, ...root.getChildMeshes(false)]
-        : [root];
+      const meshes =
+        includeDescendants && root.getChildMeshes
+          ? [root, ...root.getChildMeshes(false)]
+          : [root];
       for (const m of meshes) {
         if (!m || m.isDisposed?.() || !m.getBoundingInfo) continue;
         if (typeof m.getTotalVertices === "function" && m.getTotalVertices() === 0) continue;
@@ -741,9 +810,12 @@ export class RenderingManager {
 
   removeShadowCaster(mesh) {
     if (!mesh) return;
+    const includeDescendants = this._casters.get(mesh) ?? true;
     this._casters.delete(mesh);
-    if (!this.shadowGenerator) return;
-    this.shadowGenerator.removeShadowCaster(mesh, true);
+    if (this.shadowGenerator) {
+      this.shadowGenerator.removeShadowCaster(mesh, includeDescendants);
+    }
+    this._fitShadowFrustumToCasters();
   }
 
   _isFullyInvisibleCaster(mesh) {
@@ -798,18 +870,24 @@ export class RenderingManager {
   }
 
   setExposure(value) {
-    this.settings.exposure = value;
+    const v = Number(value);
+    if (!Number.isFinite(v)) return;
+    const clamped = Math.max(0, v);
+    this.settings.exposure = clamped;
     const ipc = this.scene.imageProcessingConfiguration;
     if (ipc) {
-      ipc.exposure = value;
+      ipc.exposure = clamped;
       // マテリアル個別の cameraExposure は触らない（シーン IPC + ポストプロセスで一元管理）
     }
   }
 
   setContrast(value) {
-    this.settings.contrast = value;
+    const v = Number(value);
+    if (!Number.isFinite(v)) return;
+    const clamped = Math.max(0, v);
+    this.settings.contrast = clamped;
     if (this.scene.imageProcessingConfiguration) {
-      this.scene.imageProcessingConfiguration.contrast = value;
+      this.scene.imageProcessingConfiguration.contrast = clamped;
     }
   }
 
@@ -935,31 +1013,51 @@ export class RenderingManager {
   // --- IBL ---
 
   async _loadIblAsync() {
-    const base = (import.meta.env?.BASE_URL || "/").replace(/\/?$/, "/");
-    const candidates = [
-      `${base}env/studio.env`,
-      `${base}env/default.env`
-    ];
+    if (this._envTexture) return;
+    if (this._iblLoadingPromise) return this._iblLoadingPromise;
 
-    for (const url of candidates) {
-      try {
-        const ok = await this._urlExists(url);
-        if (!ok) continue;
-        if (this._envTexture) {
-          this._envTexture.dispose();
+    const run = async () => {
+      const base = (import.meta.env?.BASE_URL || "/").replace(/\/?$/, "/");
+      const candidates = [
+        `${base}env/studio.env`,
+        `${base}env/default.env`
+      ];
+
+      for (const url of candidates) {
+        if (this._missingIblUrls.has(url)) continue;
+        try {
+          const ok = await this._urlExists(url);
+          if (this._disposed) return;
+          if (!ok) {
+            this._missingIblUrls.add(url);
+            continue;
+          }
+          if (this._envTexture) {
+            this._envTexture.dispose();
+          }
+          this._envTexture = CubeTexture.CreateFromPrefilteredData(url, this.scene);
+          this._envTexture.name = "iblEnv";
+          this._syncIblForMaterialMode();
+          return;
+        } catch (e) {
+          console.warn("[RenderingManager] IBL load failed:", url, e);
         }
-        this._envTexture = CubeTexture.CreateFromPrefilteredData(url, this.scene);
-        this._envTexture.name = "iblEnv";
-        this._syncIblForMaterialMode();
-        return;
-      } catch (e) {
-        console.warn("[RenderingManager] IBL load failed:", url, e);
       }
-    }
 
-    // フォールバック: プログラム生成の簡易環境キューブ（PBR 時のみ使用。prefiltered ではない）
-    this._fallbackEnvTexture = this._createFallbackEnvTexture();
-    this._syncIblForMaterialMode();
+      if (this._disposed) return;
+      // フォールバック: プログラム生成の簡易環境キューブ（PBR 時のみ使用。prefiltered ではない）
+      if (this._fallbackEnvTexture) {
+        this._fallbackEnvTexture.dispose();
+        this._fallbackEnvTexture = null;
+      }
+      this._fallbackEnvTexture = this._createFallbackEnvTexture();
+      this._syncIblForMaterialMode();
+    };
+
+    this._iblLoadingPromise = run().finally(() => {
+      this._iblLoadingPromise = null;
+    });
+    return this._iblLoadingPromise;
   }
 
   /**
@@ -973,12 +1071,9 @@ export class RenderingManager {
       this.scene.environmentIntensity = 0;
       return;
     }
-    const tex = this._envTexture || this._fallbackEnvTexture;
-    if (!tex) {
+    if (!this._envTexture && !this._fallbackEnvTexture) {
       // まだロード中ならフォールバック生成を試みる
-      if (!this._fallbackEnvTexture) {
-        this._fallbackEnvTexture = this._createFallbackEnvTexture();
-      }
+      this._fallbackEnvTexture = this._createFallbackEnvTexture();
     }
     const env = this._envTexture || this._fallbackEnvTexture;
     if (env) {
@@ -999,7 +1094,13 @@ export class RenderingManager {
 
   _urlExists(url) {
     return fetch(url, { method: "HEAD" })
-      .then((r) => r.ok)
+      .then((r) => {
+        if (!r.ok) return false;
+        const ct = (r.headers?.get("content-type") || "").toLowerCase();
+        // SPA フォールバックで index.html が 200 OK で返るケースを除外
+        if (ct.includes("text/html")) return false;
+        return true;
+      })
       .catch(() => false);
   }
 
@@ -1007,21 +1108,22 @@ export class RenderingManager {
     try {
       const size = 128;
       const faces = [];
-      // PBR反射が方向性を持って見えるよう、屋内照明風のパターンを生成
-      // 上面=空(青みがかった寒色)、天井=暖白色、床=暗め、側面=中間トーン
+      // PBR 反射が方向性を持って見えるよう、屋内照明風のパターンを生成
+      // WebGL / Babylon.js キューブマップ順序: [+X, -X, +Y, -Y, +Z, -Z]
+      // 天井(+Y)=暖白色、床(-Y)=暗め、前面(+Z)=明るい窓側、背面(-Z)=暗めの壁、側面(±X)=暖色の壁
       const facePatterns = [
         // +X (右面): 暖色の壁
         { top: [140, 130, 120], bottom: [90, 85, 75] },
         // -X (左面): 暖色の壁
         { top: [140, 130, 120], bottom: [90, 85, 75] },
-        // +Z (前面): 明るい窓側/天井灯
-        { top: [185, 180, 170], bottom: [120, 115, 105] },
-        // -Z (背面): 暗めの壁
-        { top: [110, 105, 100], bottom: [65, 60, 55] },
         // +Y (天井): 暖白色の天井灯
         { top: [210, 205, 190], bottom: [180, 175, 160] },
         // -Y (床): 暗い床材
-        { top: [85, 80, 75], bottom: [50, 48, 45] }
+        { top: [85, 80, 75], bottom: [50, 48, 45] },
+        // +Z (前面): 明るい窓側/天井灯
+        { top: [185, 180, 170], bottom: [120, 115, 105] },
+        // -Z (背面): 暗めの壁
+        { top: [110, 105, 100], bottom: [65, 60, 55] }
       ];
       for (let f = 0; f < 6; f++) {
         const pat = facePatterns[f];
@@ -1047,7 +1149,7 @@ export class RenderingManager {
         this.scene,
         faces,
         size,
-        5, // TEXTUREFORMAT_RGBA
+        Constants.TEXTUREFORMAT_RGBA,
         undefined,
         true, // genMipMaps
         false
@@ -1082,12 +1184,27 @@ export class RenderingManager {
     const prev = this.materialMode;
     this.materialMode = next;
 
+    const cfg = QUALITY_PRESETS[this.resolvedQuality] || QUALITY_PRESETS.medium;
+
     if (next === "pbr") {
       // Standard 滞在中に潰した PBR FX を復元（無ければプリセット既定）
       const snap = this._pbrFxSnapshot;
-      // プリセット再適用で潰さない共通設定
-      const keepExposure = this.settings.exposure;
-      const keepFxaa = this.settings.fxaa;
+
+      // まず最終設定を this.settings 上で確定させ、サブシステムへの反映は1回に集約する
+      this.settings.shadowMapSize = cfg.shadowMapSize;
+      this.settings.rimLight = !!cfg.rimLight;
+      this.settings.useCascadedShadows = this.xrMode ? false : !!cfg.useCascadedShadows;
+      this.settings.msaa = this.xrMode ? 0 : (cfg.msaa || 0);
+      this.settings.bloom = this.xrMode ? false : (snap && typeof snap.bloom === "boolean" ? snap.bloom : !!cfg.bloom);
+      this.settings.sharpen = this.xrMode ? false : (snap && typeof snap.sharpen === "boolean" ? snap.sharpen : !!cfg.sharpen);
+      this.settings.ssao = this.xrMode
+        ? false
+        : (snap && typeof snap.ssao === "boolean"
+            ? snap.ssao
+            : (this.resolvedQuality !== "low" ? true : !!cfg.ssao));
+      if (snap && typeof snap.dof === "boolean") {
+        this.settings.dof = snap.dof;
+      }
 
       this.settings.ibl = snap ? !!snap.ibl : true;
       if (snap && typeof snap.iblIntensity === "number") {
@@ -1095,33 +1212,20 @@ export class RenderingManager {
       } else if (!(this.settings.iblIntensity > 0)) {
         this.settings.iblIntensity = 0.55;
       }
-      // ACES tone mapping のトーン圧縮を補償し、PBR で少しシャープに見せる
-      this._savedContrast = this.settings.contrast;
-      this.settings.contrast = Math.max(1.15, this._savedContrast + 0.2);
-      this.setContrast(this.settings.contrast);
-      // モード切替時は影の濃さをモード既定へ合わせる（IBL で薄くならないよう濃くする）
-      this.setShadowDarkness(SHADOW_DARKNESS_PBR);
 
-      // 品質プリセットをフル再適用（MSAA・Bloom 等。影 ON/OFF は維持）
-      const keepShadow = this.settings.shadowEnabled;
-      const cfg = QUALITY_PRESETS[this.resolvedQuality] || QUALITY_PRESETS.medium;
-      this._applyPreset(cfg);
-      this.setExposure(keepExposure);
-      this.settings.fxaa = keepFxaa;
-      this.setShadowEnabled(keepShadow);
-
-      // 手動トグル（DoF 等）とスナップショットをプリセットの上に重ねる
-      if (snap) {
-        if (typeof snap.bloom === "boolean") this.settings.bloom = snap.bloom;
-        if (typeof snap.dof === "boolean") this.settings.dof = snap.dof;
-        if (typeof snap.sharpen === "boolean") this.settings.sharpen = snap.sharpen;
-        if (typeof snap.ssao === "boolean") this.settings.ssao = snap.ssao;
-      } else if (this.resolvedQuality !== "low") {
-        this.settings.ssao = true;
+      // PBR への遷移時のみ contrast を補償ブースト（PBR 滞在中の再呼び出しで無限加算しない）
+      if (prev !== "pbr") {
+        this._savedContrast = this.settings.contrast;
+        this.setContrast(Math.max(1.15, this._savedContrast + 0.2));
+        this.settings.shadowDarkness = SHADOW_DARKNESS_PBR;
+        if (this.shadowGenerator && typeof this.shadowGenerator.setDarkness === "function") {
+          this.shadowGenerator.setDarkness(this._toBabylonShadowDarkness(SHADOW_DARKNESS_PBR));
+        }
       }
+
+      // 確定した最終設定に対して1回だけ適用
+      this._applyCurrentPbrSettings(cfg);
       this._fitShadowFrustumToCasters();
-      this._syncPipelineFromSettings();
-      this._syncIblForMaterialMode();
     } else {
       // PBR 離脱前に FX を退避（復帰時用）
       if (prev === "pbr") {
@@ -1135,21 +1239,40 @@ export class RenderingManager {
         };
       }
       if (this._savedContrast !== undefined) {
-        this.settings.contrast = this._savedContrast;
         this.setContrast(this._savedContrast);
       }
-      this.setShadowDarkness(SHADOW_DARKNESS_STANDARD);
+      if (prev !== "standard") {
+        this.settings.shadowDarkness = SHADOW_DARKNESS_STANDARD;
+        if (this.shadowGenerator && typeof this.shadowGenerator.setDarkness === "function") {
+          this.shadowGenerator.setDarkness(this._toBabylonShadowDarkness(SHADOW_DARKNESS_STANDARD));
+        }
+      }
       // Standard 固定設定へ（解像度は supersampling 無し）
-      const cfg = QUALITY_PRESETS[this.resolvedQuality] || QUALITY_PRESETS.medium;
       this._applyPixelRatio(cfg);
       this._applyStandardBaseline();
     }
   }
 
   setXrMode(inXr) {
-    this.xrMode = !!inXr;
+    const next = !!inXr;
+    if (next === this.xrMode) return;
+    this.xrMode = next;
+
     if (this.xrMode) {
-      // SSAO / Bloom / DoF / シャープネス / CSM を OFF
+      // XR 入場前のユーザー設定をスナップショット退避
+      this._xrSnapshot = {
+        exposure: this.settings.exposure,
+        fxaa: this.settings.fxaa,
+        bloom: this.settings.bloom,
+        sharpen: this.settings.sharpen,
+        ssao: this.settings.ssao,
+        dof: this.settings.dof,
+        msaa: this.settings.msaa,
+        rimLight: this.settings.rimLight,
+        useCascadedShadows: this.settings.useCascadedShadows
+      };
+
+      // SSAO / Bloom / DoF / シャープネス / CSM / リム / IBL を OFF
       if (this.pipeline) {
         this.pipeline.bloomEnabled = false;
         this.pipeline.depthOfFieldEnabled = false;
@@ -1165,15 +1288,25 @@ export class RenderingManager {
         this._rebuildShadowGenerator();
       }
       if (this.rimLight) this.rimLight.setEnabled(false);
+      this._syncIblForMaterialMode();
     } else {
       const cfg = QUALITY_PRESETS[this.resolvedQuality] || QUALITY_PRESETS.medium;
-      this.settings.useCascadedShadows = !!cfg.useCascadedShadows;
-      this._applyPreset(cfg);
-      this._syncLightingForMaterialMode();
+      // 退避したユーザー設定を復元（プリセット既定値で破壊しない）
+      if (this._xrSnapshot) {
+        Object.assign(this.settings, this._xrSnapshot);
+        this._xrSnapshot = null;
+      }
+      if (this.materialMode === "standard") {
+        this._applyPixelRatio(cfg);
+        this._applyStandardBaseline();
+      } else {
+        this._applyCurrentPbrSettings(cfg);
+      }
     }
   }
 
   dispose() {
+    this._disposed = true;
     if (this._autoObserver) {
       this.scene.onAfterRenderObservable.remove(this._autoObserver);
       this._autoObserver = null;
@@ -1193,6 +1326,26 @@ export class RenderingManager {
     if (this.shadowGenerator) {
       this.shadowGenerator.dispose();
       this.shadowGenerator = null;
+    }
+    if (this.hemiLight) {
+      this.hemiLight.dispose();
+      this.hemiLight = null;
+    }
+    if (this.keyLight) {
+      this.keyLight.dispose();
+      this.keyLight = null;
+    }
+    if (this.fillLight) {
+      this.fillLight.dispose();
+      this.fillLight = null;
+    }
+    if (this.rimLight) {
+      this.rimLight.dispose();
+      this.rimLight = null;
+    }
+    this._casters.clear();
+    if (this.scene) {
+      this.scene.environmentTexture = null;
     }
     if (this._envTexture) {
       this._envTexture.dispose();

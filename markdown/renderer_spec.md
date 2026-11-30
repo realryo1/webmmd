@@ -53,16 +53,16 @@ index.html (#renderCanvas)
 | 品質 | 方式 |
 |---|---|
 | low〜medium | `ShadowGenerator` + PCF |
-| high〜ultra | `CascadedShadowGenerator`（`numCascades=2`, `autoCalcDepthBounds=false`） |
+| high〜ultra | `CascadedShadowGenerator`（`numCascades=2`, `autoCalcDepthBounds=true`） |
 
 - bias / normalBias は MMD スケール向けに調整
 - PCF フィルタ品質: Standard デスクトップ `MEDIUM` / Standard モバイル `LOW` / PBR `HIGH`
 - Standard モバイル: 影マップ 512 + `refreshRate=2`（隔フレーム更新。144Hz で半レート落ちしにくくする）
-- 半透明マテリアルはキャスタ除外
+- `alpha <= 0.01`（完全透明）のマテリアルのみキャスタ除外
 - `receiveShadows` をモデル配下で有効化（モデルは cast + receive = 自己影あり）
 - `settings.shadowEnabled`（既定 `true`）: 全体の影 ON/OFF。`setShadowEnabled` で即時反映。Standard / PBR 共通。品質プリセットでは上書きしない
-- `settings.shadowDarkness`（0〜1）: Standard 既定 `0.35` / PBR 既定 `0.75`
-- `setShadowDarkness(v)` で即時反映。モード切替時はモード既定へ戻す
+- `settings.shadowDarkness`（0〜1、値が大きいほど影が濃い）: Standard 既定 `0.35` / PBR 既定 `0.75`
+- `setShadowDarkness(v)` で即時反映。Babylon の `ShadowGenerator.setDarkness()` は `0=真っ黒 / 1=影なし` の仕様のため、`1 - darkness` に反転して渡す。モード切替時はモード既定へ戻す
 - **PBR 影コントラスト連動**: 濃さ上昇に応じ hemi / fill / rim / ambient / 実効 IBL を減衰（キー影だけでなく影内の埋め光も暗くする）。倍率は `fill=1-d*0.85` / `hemi=1-d*0.70` / `rim=1-d*0.35` / `ambient=1-d*0.50` / `IBL=1-d*0.55`。`settings.iblIntensity` 自体は保持。Standard では連動なし
 - UI: グラフィックスパネル「影」トグル + 「影の濃さ」スライダー（`webmmd-graphics-settings` に永続化）
 - モデル別「影を落とす」UI は廃止。モデルはロード時にキャスタ登録（全体 OFF 時は投影しない）
@@ -84,6 +84,10 @@ index.html (#renderCanvas)
 
 `SSAO2RenderingPipeline`: デスクトップ + medium以上 + **PBR のみ**。medium 以上で既定 ON。未使用時は dispose。
 
+**カメラ切替への追従（`setActiveCamera`）:**
+
+- 通常カメラ（`ArcRotateCamera`）と `MmdCamera` の切替時に `renderingManager.setActiveCamera(camera)` を呼び出し、`DefaultRenderingPipeline` および `SSAO2RenderingPipeline` の対象カメラを現在のアクティブカメラへ追従させる。
+
 **トーンマップ / 露出の適用方法（`_syncImageProcessingMode`）:**
 
 - PBR: `applyByPostProcess=true`（ポストプロセスで一括適用）
@@ -94,7 +98,7 @@ index.html (#renderCanvas)
 ### 2.4 IBL
 
 1. `public/env/studio.env` または `default.env` を `CubeTexture.CreateFromPrefilteredData` で読込
-2. 無ければ 128px `RawCubeTexture` で方向性のある屋内照明風フォールバック生成（mipmap 有効）
+2. 無ければ 128px `RawCubeTexture` で方向性のある屋内照明風フォールバック生成（mipmap 有効、面順序は Babylon 規約に従い `[+X, -X, +Y, -Y, +Z, -Z]`）
 3. ReflectionProbe を environmentTexture に直接は付けない
 4. Vite PWA `globPatterns` に `env` を含む
 5. **PBR のみ** `environmentTexture` を設定。Standard では常に `null`
@@ -103,9 +107,9 @@ index.html (#renderCanvas)
 
 `auto` / `low` / `medium` / `high` / `ultra`
 
-**Standard**: `pixelRatio` は常に 1（supersampling しない）。影・rim 等は `STANDARD_BASELINE`（デスクトップ: 影 1024 / rim ON、モバイル: 影 512 / rim OFF）。
+**Standard**: 解像度も含めプリセットで変更しない（`pixelRatio` は常に 1 固定、supersampling しない）。影・rim 等も `STANDARD_BASELINE`（デスクトップ: 影 1024 / rim ON、モバイル: 影 512 / rim OFF）で固定。
 
-**PBR**: 解像度スケールとシャドウ解像度もプリセットが唯一の入口。システムパネルの個別 UI は廃止済み。モバイルは `pixelRatio` 上限 1。
+**PBR**: 解像度スケールとシャドウ解像度もプリセットが唯一の入口。システムパネルの個別 UI は廃止済み。モバイルは `pixelRatio` 上限 1。品質プリセット変更時もユーザーの露出（`exposure`）設定は上書きせず保持する。
 
 | プリセット | pixelRatio | shadowMapSize | CSM | MSAA | 主な効果（PBR） |
 |---|---|---|---|---|---|
@@ -118,18 +122,18 @@ index.html (#renderCanvas)
 
 - auto: 端末スコア + 実測 FPS / `screen.refreshRate` 比で切替（144Hz で 72fps＝半レートでも品質を落とせる）
 - DoF は手動トグル専用（プリセットでは上書きしない）
-- XR 入場時: SSAO / Bloom / DoF / シャープネス / CSM 強制 OFF（`setXrMode(true)`）
+- XR 入場時: SSAO / Bloom / DoF / シャープネス / CSM 強制 OFF（`setXrMode(true)`）。XR 退場時（`setXrMode(false)`）に退避しておいたユーザー設定を復元
 
 ### 2.6 露出
 
-`scene.imageProcessingConfiguration.exposure` と、存在する `MmdStandardMaterial.cameraExposure` を同期。
+`scene.imageProcessingConfiguration.exposure`（シーン IPC + ポストプロセス）で一元管理。`MmdStandardMaterial.cameraExposure` への個別同期は廃止済み。
 
 ### 2.7 PBR 照明最適化
 
 - モード切替時（`setMaterialMode`）に以下を自動調整:
   - `scene.ambientColor`: Standard `(0.5, 0.5, 0.5)` → PBR ベース `(0.1, 0.1, 0.12)`（影濃さ連動でさらに減衰）
   - `hemiLight.specular`: Standard `(0,0,0)` → PBR `(0.15, 0.15, 0.15)`
-  - `contrast`: Standard 既定値 → PBR 切替時に +0.15（最低 1.1）。Standard 復帰時に復元
+  - `contrast`: Standard 既定値 → PBR 切替時に `+0.2`（最低 `1.15`）。Standard 復帰時に復元
   - `shadowDarkness`: Standard `0.35` → PBR `0.75`
 - PBR ライト強度（`LIGHT_LEVELS_PBR`）: hemi `0.32` / key `2.2` / fill `0.1` / rim `0.28`  
   （キー主体。実効値は `shadowDarkness` 連動でさらに減衰）
@@ -209,7 +213,7 @@ createMmdModel(mesh, {
 
 | コントロール | 表示 | 動作 |
 |---|---|---|
-| 品質プリセット | 常時 | `setQualityPreset`（Standard は解像度のみ） |
+| 品質プリセット | 常時 | `setQualityPreset`（Standard は解像度も含め `pixelRatio = 1` / `STANDARD_BASELINE` 固定） |
 | マテリアル | 常時 | `switchMaterialMode`（再ロード） |
 | 露出 / FXAA | 常時 | RenderingManager |
 | Bloom / DoF / シャープ / SSAO / IBL / キーワード質感 | **PBR のみ**（`.graphics-pbr-only`） | RenderingManager |
@@ -240,7 +244,6 @@ vite.config.js
 
 ## 7. 既知の注意点
 
-- XR 終了時は `_restoreDesktopState` + `restoreAfterXr` でデスクトップ表示を戻す
-- `#overlay-gyro-recalibrate-button` は未配線
-- IBL フォールバックは 128px mipmap 有効の方向性あるキューブマップ（prefiltered ではないため `studio.env` には劣る）
+- XR 終了時は `_restoreDesktopState` + `restoreAfterXr` + `setXrMode(false)` でデスクトップ表示とユーザー設定を復元
+- IBL フォールバックは 128px mipmap 有効の方向性あるキューブマップ（面順序 `[+X, -X, +Y, -Y, +Z, -Z]`、prefiltered ではないため `studio.env` には劣る）
 - 旧 API（`ImportMeshAsync` / `addAnimation` / `physicsEnabled` / `dirLight._shadowGenerator` / TextureAlphaChecker パッチ）は削除済み

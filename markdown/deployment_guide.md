@@ -44,13 +44,13 @@ npm run dev
 ```
   VITE v5.2.0  ready in 300 ms
 
-  ➜  Local:   http://localhost:5173/
+  ➜  Local:   http://localhost:5173/webmmd/
   ➜  Network: use --host to expose
 ```
 
 #### 手順 2：ブラウザでのアクセス
 
-1. ブラウザで `http://localhost:5173/` にアクセスする。
+1. ブラウザで `http://localhost:5173/webmmd/` にアクセスする。
 2. PMX モデルや VMD モーションをドラッグ＆ドロップ、または UI から読み込ませて動作を確認する。
 
 ---
@@ -70,11 +70,19 @@ Tailscale の `tailscale serve` を使うと、ローカルの開発サーバー
 
 #### 手順 1：開発サーバーの起動
 
-1. 通常どおり Vite 開発サーバーを起動する（`--host` オプションは不要）。
+1. Vite 開発サーバーを起動する（`--host` オプションは不要）。Tailscale Serve 経由でも HMR（ホットリロード）を有効にしたい場合は、環境変数 `TAILSCALE_HMR=1` を指定して起動する。
+
+```powershell
+# PowerShell の場合（Tailscale 経由で HMR を有効化）
+$env:TAILSCALE_HMR="1"; npm run dev
+```
 
 ```bash
-npm run dev
+# bash / zsh の場合
+TAILSCALE_HMR=1 npm run dev
 ```
+
+> 通常のローカル開発（`http://localhost:5173/webmmd/`）では `TAILSCALE_HMR` を設定せずに `npm run dev` を実行する。
 
 #### 手順 2：Tailscale Serve の設定
 
@@ -92,7 +100,7 @@ tailscale serve --bg http://localhost:5173
 1. 割り当てられた Tailscale の HTTPS ドメインを確認する。
 
 ```
-例: https://[PC名].[テイルネット名].ts.net/
+例: https://[PC名].[テイルネット名].ts.net/webmmd/
 ```
 
 2. 同一の Tailscale に接続した Quest などのデバイスから、その URL に直接アクセスする。

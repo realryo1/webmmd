@@ -37,18 +37,12 @@ async function main() {
   );
 
   const xrManager = new XrManager(babylonEngine.scene, babylonEngine.ground);
-  xrManager.mmdManager = mmdManager;
   xrManager.babylonEngine = babylonEngine;
   const vrButton = document.getElementById("overlay-vr-button");
   await xrManager.initialize(vrButton);
 
   const uiManager = new UIManager(babylonEngine, mmdManager, xrManager);
-
-  if (typeof uiManager.restoreSession === "function") {
-    uiManager.restoreSession();
-  } else {
-    uiManager.showLoading(false);
-  }
+  uiManager.showLoading(false);
 
   window.babylonApp = {
     engine: babylonEngine,
