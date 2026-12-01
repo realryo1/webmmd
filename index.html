@@ -17,14 +17,25 @@
         <input class="scene-input" type="file" accept=".yml,.yaml" hidden />
         <section class="panel" data-section-id="assets-path">
           <div class="panel-header">
-            <h3>パス指定</h3>
+            <h3>アセットフォルダ</h3>
             <span class="panel-toggle-icon">▼</span>
           </div>
           <div class="panel-content">
             <div class="panel-content-inner">
               <div class="field" id="assets-controls">
-                <p id="assets-path-display" class="motion-empty" style="margin:0">現在のアセットパス：未設定</p>
-                <button id="assets-open-button" type="button" class="action-button">アセットフォルダを設定・更新</button>
+                <p id="assets-path-display" class="motion-empty" style="margin:0">登録フォルダなし（ドラッグ＆ドロップでも追加可）</p>
+                <div id="assets-folders-list" class="assets-folders-list"></div>
+                <div class="assets-actions">
+                  <button id="assets-open-button" type="button" class="action-button">＋ フォルダ追加</button>
+                  <button id="assets-rescan-button" type="button" class="action-button assets-rescan-button" disabled>再スキャン</button>
+                </div>
+                <button id="assets-reconnect-all-button" type="button" class="action-button assets-reconnect-button" hidden>
+                  未許可フォルダを一括再接続
+                </button>
+                <p class="assets-hint">
+                  フォルダ・PMX・VMD・ZIP・YAML を画面へドラッグ＆ドロップ可能。<br>
+                  許可時に「アクセスするたびに許可する」を選ぶと次回から自動読込されます。
+                </p>
               </div>
             </div>
           </div>
@@ -383,6 +394,14 @@
           <!-- 動的に.pmxファイル一覧が挿入されます -->
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- ドラッグ＆ドロップオーバーレイ -->
+  <div id="drop-overlay" class="drop-overlay" hidden>
+    <div class="drop-overlay__card">
+      <div class="drop-overlay__title">ここにドロップして読み込み</div>
+      <div class="drop-overlay__desc">フォルダ（登録＆自動監視） / PMX / VMD / ZIP / YAML / 音声</div>
     </div>
   </div>
 

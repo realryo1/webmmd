@@ -1,6 +1,7 @@
-import { extractZipEntries } from "../utils/zipLoader";
+import { extractZipEntries, listZipEntries } from "../utils/zipLoader";
 import yaml from "js-yaml";
-import { saveDirectoryHandle, getDirectoryHandle, resetAllData } from "../utils/db";
+import { resetAllData } from "../utils/db";
+import { AssetWorkspaceManager } from "../utils/AssetWorkspaceManager";
 
 const AUDIO_FILE_RE = /\.(mp3|wav|ogg|m4a)$/i;
 const SCENE_BASE_SETTINGS_KEY = "webmmd-scene-base-settings";
@@ -13,7 +14,6 @@ export class UIManager {
   engine = null;
   mmdManager = null;
   xrManager = null;
-  directoryHandle = null;
   _motionApplyInFlight = false;
   _audioByDirAndBase = new Set();
   _audioByBase = new Set();
@@ -39,7 +39,13 @@ export class UIManager {
 
   assetsDirectoryInput = null;
   assetsPathDisplay = null;
+  assetsFoldersList = null;
+  assetsRescanButton = null;
+  assetsReconnectAllButton = null;
+  dropOverlay = null;
   deployedModelsList = null;
+  assetWorkspace = null;
+  _dragDepth = 0;
 
   addModelWindowButton = null;
   modelSelectModal = null;
@@ -69,9 +75,11 @@ export class UIManager {
     this.xrManager = xrManager;
 
     this.initElements();
+    this.initAssetWorkspace();
     this.setupEvents();
+    this.setupDragAndDrop();
     this.setupSidebarResize();
-    this.restoreDirectoryHandle();
+    this.assetWorkspace.restore();
     this.setupConsoleHook();
   }
 
@@ -213,6 +221,10 @@ export class UIManager {
 
     this.assetsDirectoryInput = document.getElementById("assets-directory-input");
     this.assetsPathDisplay = document.getElementById("assets-path-display");
+    this.assetsFoldersList = document.getElementById("assets-folders-list");
+    this.assetsRescanButton = document.getElementById("assets-rescan-button");
+    this.assetsReconnectAllButton = document.getElementById("assets-reconnect-all-button");
+    this.dropOverlay = document.getElementById("drop-overlay");
     this.deployedModelsList = document.getElementById("deployed-models-list");
 
     this.addModelWindowButton = document.getElementById("add-model-window-button");
@@ -434,28 +446,21 @@ export class UIManager {
       }
     });
 
-    // アセットフォルダ設定ボタンのクリック
+    // アセットフォルダ追加ボタンのクリック
     const assetsOpenButton = document.getElementById("assets-open-button");
     if (assetsOpenButton) {
       assetsOpenButton.addEventListener("click", async () => {
-        if (window.showDirectoryPicker) {
-          // 既存ハンドルがあり未許可の場合は、このクリックから確認ダイアログを出して再接続
-          if (this.directoryHandle) {
-            const currentPermission = await this.directoryHandle.queryPermission({ mode: "read" });
-            if (currentPermission !== "granted") {
-              if (await this.ensureAssetsAccess()) return;
-            }
-          }
+        if (this.assetWorkspace?.supportsDirectoryPicker) {
           try {
-            const handle = await window.showDirectoryPicker({ mode: "read" });
-            this.directoryHandle = handle;
-            await saveDirectoryHandle(handle);
-            await this.loadDirectoryHandle(handle);
+            this.showLoading(true, "アセットフォルダをスキャン中...");
+            await this.assetWorkspace.pickAndAddFolder();
           } catch (err) {
-            if (err.name !== "AbortError") {
+            if (err?.name !== "AbortError") {
               console.error(err);
               this.setStatusText(`アセットフォルダ選択エラー: ${err.message}`);
             }
+          } finally {
+            this.showLoading(false);
           }
         } else {
           this.assetsDirectoryInput?.click();
@@ -463,10 +468,32 @@ export class UIManager {
       });
     }
 
-    // アセットフォルダ選択イベント
+    // 再スキャンボタン
+    this.assetsRescanButton?.addEventListener("click", async () => {
+      if (!this.assetWorkspace) return;
+      this.showLoading(true, "アセットフォルダを再スキャン中...");
+      try {
+        await this.assetWorkspace.rescanAll({ silent: false, reason: "manual" });
+      } finally {
+        this.showLoading(false);
+      }
+    });
+
+    // 未許可フォルダの一括再接続ボタン
+    this.assetsReconnectAllButton?.addEventListener("click", async () => {
+      if (!this.assetWorkspace) return;
+      this.showLoading(true, "アセットフォルダへ再接続中...");
+      try {
+        await this.assetWorkspace.ensureAccess();
+      } finally {
+        this.showLoading(false);
+      }
+    });
+
+    // アセットフォルダ選択イベント（非対応ブラウザ用フォールバック）
     this.assetsDirectoryInput?.addEventListener("change", async () => {
       if (this.assetsDirectoryInput.files && this.assetsDirectoryInput.files.length > 0) {
-        await this.handleAssetsDirectorySelected(this.assetsDirectoryInput.files);
+        await this.assetWorkspace?.setFallbackFiles(this.assetsDirectoryInput.files);
       }
     });
 
@@ -884,12 +911,14 @@ export class UIManager {
       const zipFile = fileList.find(f => f.name.toLowerCase().endsWith(".zip"));
 
       if (zipFile) {
-        this.setStatusText("ZIPアーカイブを解凍中...");
-        const entries = await extractZipEntries(zipFile);
-        this.mmdManager.addFiles(entries);
-        const pmxEntries = entries.filter(e => e.name.toLowerCase().endsWith(".pmx"));
+        const tZipStart = performance.now();
+        this.setStatusText("ZIPアーカイブの目次を確認中...");
+        const toc = await listZipEntries(zipFile);
+        const pmxEntries = toc.filter(e => e.name.toLowerCase().endsWith(".pmx"));
         if (pmxEntries.length === 0) throw new Error("ZIPの中に .pmx ファイルが見つかりません");
 
+        let targetPmxPath = pmxEntries[0].path;
+        pmxName = pmxEntries[0].name;
         if (pmxEntries.length > 1) {
           this.showLoading(false);
           const selectedName = await this.showZipModelSelect(pmxEntries.map(e => e.name));
@@ -897,11 +926,20 @@ export class UIManager {
             this.setStatusText("モデルの選択がキャンセルされました。");
             return;
           }
+          const matched = pmxEntries.find(e => e.name === selectedName);
+          targetPmxPath = matched ? matched.path : selectedName;
           pmxName = selectedName;
-          this.showLoading(true, "モデルデータを読み込み中...");
+          this.showLoading(true, "ZIP内の必要ファイルを解凍中...");
         } else {
-          pmxName = pmxEntries[0].name;
+          this.showLoading(true, "ZIP内の必要ファイルを解凍中...");
         }
+
+        this.setStatusText("ZIPアーカイブを高速解凍中...");
+        const entries = await extractZipEntries(zipFile, { targetPmxPath });
+        this.mmdManager.addFiles(entries);
+        console.info(
+          `[Perf] ZIP解凍 (${zipFile.name}): ${(performance.now() - tZipStart).toFixed(0)}ms (${entries.length}ファイル)`
+        );
       } else {
         this.mmdManager.addFiles(fileList);
         const pmxFile = fileList.find(f => f.name.toLowerCase().endsWith(".pmx"));
@@ -1037,23 +1075,16 @@ export class UIManager {
     }
   }
 
-  async handleAssetsDirectorySelected(files) {
-    this.showLoading(true, "アセットフォルダを解析中...");
+  async handleAssetsDirectorySelected(files, { silent = false } = {}) {
+    if (!silent) {
+      this.showLoading(true, "アセットフォルダを解析中...");
+    }
     try {
-      const fileList = Array.from(files);
+      const fileList = Array.from(files || []);
       this.assetsFiles = fileList;
       this._rebuildAudioIndex(fileList);
       // MmdManagerにすべてのファイルを登録
       this.mmdManager.addFiles(fileList);
-
-      // フォルダ名（ルート名）の表示
-      if (fileList.length > 0 && fileList[0].webkitRelativePath) {
-        const rootDir = fileList[0].webkitRelativePath.split("/")[0];
-        if (this.assetsPathDisplay) {
-          this.assetsPathDisplay.textContent = `現在のアセットパス：${rootDir}`;
-          this.assetsPathDisplay.classList.remove("motion-empty");
-        }
-      }
 
       // アセットモデルリストの更新
       this.updateAssetsModelList(fileList);
@@ -1063,12 +1094,16 @@ export class UIManager {
         this.updateDeployedModelsList();
       }
 
-      this.setStatusText(`アセットフォルダが設定されました。ファイル数: ${fileList.length}`);
+      if (!silent) {
+        this.setStatusText(`アセットを読み込みました（ファイル数: ${fileList.length}）。`);
+      }
     } catch (e) {
       this.setStatusText(`アセット解析エラー: ${e.message}`);
       console.error(e);
     } finally {
-      this.showLoading(false);
+      if (!silent) {
+        this.showLoading(false);
+      }
     }
   }
 
@@ -1113,12 +1148,13 @@ export class UIManager {
 
   buildMotionTree(vmdFiles) {
     const root = { dirs: new Map(), files: [] };
+    const isMultiFolder = (this.assetWorkspace?.folders?.length || 0) > 1;
     for (const file of vmdFiles) {
       const relativePath = (file.webkitRelativePath || file.name).replace(/\\/g, "/");
       const segments = relativePath.split("/");
       segments.pop();
-      // 先頭セグメントはアセットルート名で全ファイル共通のため表示から除外
-      if (segments.length > 0) segments.shift();
+      // 単一フォルダ時は先頭セグメントが共通ルート名のため省略（複数フォルダ時はフォルダ名を残す）
+      if (!isMultiFolder && segments.length > 0) segments.shift();
 
       let node = root;
       for (const dirName of segments) {
@@ -2282,8 +2318,8 @@ export class UIManager {
               throw new Error(`ZIPファイル「${modelData.zipName}」がアセットフォルダ内に見つかりません。`);
             }
             if (zipEntry.file) {
-              this.setStatusText(`ZIP「${modelData.zipName}」を解凍中...`);
-              const entries = await extractZipEntries(zipEntry.file);
+              this.setStatusText(`ZIP「${modelData.zipName}」を高速解凍中...`);
+              const entries = await extractZipEntries(zipEntry.file, { targetPmxPath: modelData.name });
               this.mmdManager.addFiles(entries);
             }
           }
@@ -2464,163 +2500,370 @@ export class UIManager {
     });
   }
 
+  initAssetWorkspace() {
+    this.assetWorkspace = new AssetWorkspaceManager({
+      onFilesUpdated: async (files, meta) => {
+        await this.handleAssetsDirectorySelected(files, { silent: Boolean(meta?.silent) });
+      },
+      onFoldersChanged: (folders) => {
+        this.renderAssetFolders(folders);
+      },
+      onStatus: (text) => {
+        this.setStatusText(text);
+      }
+    });
+    this.renderAssetFolders([]);
+  }
+
+  renderAssetFolders(folders) {
+    const list = Array.isArray(folders) ? folders : [];
+    const hasConnected = list.some((f) => f.status === "connected");
+    const hasPending = list.some((f) => f.status === "needs-permission");
+
+    if (this.assetsRescanButton) {
+      this.assetsRescanButton.disabled = !hasConnected;
+    }
+    if (this.assetsReconnectAllButton) {
+      if (hasPending) {
+        this.assetsReconnectAllButton.removeAttribute("hidden");
+      } else {
+        this.assetsReconnectAllButton.setAttribute("hidden", "");
+      }
+    }
+
+    if (this.assetsPathDisplay) {
+      if (list.length === 0) {
+        const dropCount = this.assetWorkspace?.droppedFiles?.length || 0;
+        const fallbackCount = this.assetWorkspace?.fallbackFiles?.length || 0;
+        if (dropCount > 0 || fallbackCount > 0) {
+          this.assetsPathDisplay.textContent = `一時読み込みファイル: ${dropCount + fallbackCount}件`;
+          this.assetsPathDisplay.classList.remove("motion-empty");
+        } else {
+          this.assetsPathDisplay.textContent = "登録フォルダなし（ドラッグ＆ドロップでも追加可）";
+          this.assetsPathDisplay.classList.add("motion-empty");
+        }
+        this.assetsPathDisplay.hidden = false;
+      } else {
+        this.assetsPathDisplay.hidden = true;
+      }
+    }
+
+    if (!this.assetsFoldersList) return;
+    this.assetsFoldersList.innerHTML = "";
+
+    for (const folder of list) {
+      const item = document.createElement("div");
+      item.className = "assets-folder-item";
+      if (folder.status === "needs-permission") {
+        item.classList.add("assets-folder-item--clickable");
+        item.title = "クリックしてアクセス許可を付与し、再接続します";
+        item.addEventListener("click", async () => {
+          this.showLoading(true, `「${folder.name}」へ再接続中...`);
+          try {
+            await this.assetWorkspace?.reconnectFolder(folder.id);
+          } finally {
+            this.showLoading(false);
+          }
+        });
+      }
+
+      const main = document.createElement("div");
+      main.className = "assets-folder-main";
+
+      const nameEl = document.createElement("div");
+      nameEl.className = "assets-folder-name";
+      nameEl.textContent = folder.name;
+      nameEl.title = folder.name;
+
+      const metaEl = document.createElement("div");
+      metaEl.className = "assets-folder-meta";
+
+      const badge = document.createElement("span");
+      badge.className = "assets-folder-badge";
+      if (folder.status === "connected" && folder.observing) {
+        badge.classList.add("assets-folder-badge--watching");
+        badge.textContent = "自動監視";
+      } else if (folder.status === "connected") {
+        badge.classList.add("assets-folder-badge--connected");
+        badge.textContent = "接続済";
+      } else if (folder.status === "needs-permission") {
+        badge.classList.add("assets-folder-badge--pending");
+        badge.textContent = "要再接続";
+      } else {
+        badge.classList.add("assets-folder-badge--error");
+        badge.textContent = folder.errorMessage || "エラー";
+      }
+      metaEl.appendChild(badge);
+
+      if (folder.status === "connected") {
+        const countEl = document.createElement("span");
+        countEl.textContent = `${folder.fileCount}件`;
+        metaEl.appendChild(countEl);
+      }
+
+      main.appendChild(nameEl);
+      main.appendChild(metaEl);
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "assets-folder-remove";
+      removeBtn.setAttribute("aria-label", `「${folder.name}」を登録解除`);
+      removeBtn.title = "このフォルダを登録解除";
+      removeBtn.textContent = "×";
+      removeBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        await this.assetWorkspace?.removeFolder(folder.id);
+      });
+
+      item.appendChild(main);
+      item.appendChild(removeBtn);
+      this.assetsFoldersList.appendChild(item);
+    }
+  }
+
   /**
    * ユーザー操作（クリック）内でアセットフォルダへの読み取り権限を確保する。
-   * File System Access API の確認ダイアログを、呼び出し元のジェスチャから直接表示する。
    * @returns {Promise<boolean>} アクセス可能なら true
    */
   async ensureAssetsAccess() {
-    // File System Access API 非対応: すでに webkitdirectory 等で読み込み済みなら OK
-    if (!window.showDirectoryPicker) {
-      if (this.assetsFiles?.length > 0) return true;
-      this.setStatusText("アセットフォルダが未設定です。「アセットフォルダを設定・更新」から選択してください。");
-      return false;
+    if (!this.assetWorkspace) {
+      return this.assetsFiles?.length > 0;
     }
-
-    if (!this.directoryHandle) {
-      if (this.assetsFiles?.length > 0) return true;
-      this.setStatusText("アセットフォルダが未設定です。「アセットフォルダを設定・更新」から選択してください。");
-      return false;
-    }
-
-    const opt = { mode: "read" };
-    let permission = await this.directoryHandle.queryPermission(opt);
-    if (permission !== "granted") {
-      // この呼び出しがクリックハンドラ先頭にある前提で確認ウィンドウを表示
-      permission = await this.directoryHandle.requestPermission(opt);
-    }
-
-    if (permission !== "granted") {
-      this.setStatusText(`アセットフォルダ「${this.directoryHandle.name}」へのアクセスが拒否されました。`);
-      return false;
-    }
-
-    // 未ロード、または前回ロードが空だった場合は再スキャン
-    if (!this.assetsFiles?.length) {
-      const loaded = await this.loadDirectoryHandle(this.directoryHandle);
-      if (!loaded) return false;
-    } else {
-      this.clearAssetsReconnectUi();
-    }
-    return true;
+    return await this.assetWorkspace.ensureAccess();
   }
 
-  clearAssetsReconnectUi() {
-    if (!this.assetsPathDisplay || !this.directoryHandle) return;
-    this.assetsPathDisplay.textContent = `現在のアセットパス：${this.directoryHandle.name}`;
-    this.assetsPathDisplay.classList.remove("motion-empty");
-    this.assetsPathDisplay.style.cursor = "";
-    this.assetsPathDisplay.title = "";
-    if (this._assetsPathReconnectHandler) {
-      this.assetsPathDisplay.removeEventListener("click", this._assetsPathReconnectHandler);
-      this._assetsPathReconnectHandler = null;
-    }
+  /**
+   * 画面全体へのドラッグ＆ドロップ（フォルダ / PMX / VMD / ZIP / YAML / 音声）を設定
+   */
+  setupDragAndDrop() {
+    const hasFiles = (e) => {
+      const types = e.dataTransfer?.types;
+      return Boolean(types && Array.from(types).includes("Files"));
+    };
+
+    this._addGlobalListener(window, "dragenter", (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      this._dragDepth++;
+      if (this.dropOverlay) this.dropOverlay.hidden = false;
+    });
+
+    this._addGlobalListener(window, "dragover", (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    });
+
+    this._addGlobalListener(window, "dragleave", (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      this._dragDepth = Math.max(0, this._dragDepth - 1);
+      if (this._dragDepth === 0 && this.dropOverlay) {
+        this.dropOverlay.hidden = true;
+      }
+    });
+
+    this._addGlobalListener(window, "drop", async (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      this._dragDepth = 0;
+      if (this.dropOverlay) this.dropOverlay.hidden = true;
+      await this.handleDroppedDataTransfer(e.dataTransfer);
+    });
   }
 
-  // 保存されたディレクトリハンドルの復元
-  async restoreDirectoryHandle() {
-    if (!window.showDirectoryPicker) return;
-    try {
-      const handle = await getDirectoryHandle();
-      if (handle) {
-        this.directoryHandle = handle;
-        
-        // パス名表示だけ仮復元 (パーミッション要求が必要なことを示す)
-        if (this.assetsPathDisplay) {
-          this.assetsPathDisplay.textContent = `現在のアセットパス：${handle.name} (再接続が必要)`;
-          this.assetsPathDisplay.classList.remove("motion-empty");
-          this.assetsPathDisplay.style.cursor = "pointer";
-          this.assetsPathDisplay.title = "クリックしてアクセス許可を付与し、再読み込みします";
-          
-          // パス表示部分のクリックでも復元できるようにイベント登録
-          this._assetsPathReconnectHandler = async () => {
-            await this.ensureAssetsAccess();
-          };
-          this.assetsPathDisplay.addEventListener("click", this._assetsPathReconnectHandler);
-        }
+  /**
+   * ドロップされたフォルダ・ファイルを判別して即読み込み／フォルダ登録する
+   * @param {DataTransfer} dataTransfer
+   */
+  async handleDroppedDataTransfer(dataTransfer) {
+    if (!dataTransfer) return;
 
-        // すでに権限がある場合は自動でロード（セッション内リロード等）
-        const currentPermission = await handle.queryPermission({ mode: "read" });
-        if (currentPermission === "granted") {
-          await this.loadDirectoryHandle(handle);
-        } else {
-          this.setStatusText(`保存されているアセットフォルダ「${handle.name}」へのアクセス許可が必要です。「モデル追加」「シーン適用」、またはアセットフォルダ設定／パス表示から再接続してください。`);
+    const dirHandles = [];
+    const droppedFiles = [];
+
+    const items = dataTransfer.items ? Array.from(dataTransfer.items) : [];
+    const canGetHandle = items.length > 0 && typeof items[0]?.getAsFileSystemHandle === "function";
+
+    if (canGetHandle) {
+      // DataTransferItem は同期ターンを過ぎると失効するため、最初にすべての Promise を起動する
+      const handlePromises = items
+        .filter((item) => item.kind === "file")
+        .map((item) => item.getAsFileSystemHandle().catch(() => null));
+      const handles = await Promise.all(handlePromises);
+
+      for (const handle of handles) {
+        if (!handle) continue;
+        if (handle.kind === "directory") {
+          dirHandles.push(handle);
+        } else if (handle.kind === "file") {
+          try {
+            const file = await handle.getFile();
+            droppedFiles.push(file);
+          } catch (err) {
+            console.warn("Failed to read dropped file:", err);
+          }
         }
       }
-    } catch (e) {
-      console.error("Failed to restore directory handle:", e);
+    } else if (dataTransfer.files && dataTransfer.files.length > 0) {
+      droppedFiles.push(...Array.from(dataTransfer.files));
     }
-  }
 
-  // ディレクトリハンドルからファイルを列挙し、アセットフォルダとして設定
-  // @returns {Promise<boolean>} 1件以上読み込めたら true
-  async loadDirectoryHandle(handle) {
-    this.showLoading(true, "アセットフォルダをスキャン中...");
-    try {
-      const files = [];
-      const getFilesRecursively = async (dirHandle, path = "") => {
-        let entries;
+    // 1. フォルダがドロップされた場合: アセットフォルダとして登録＆自動監視開始
+    if (dirHandles.length > 0 && this.assetWorkspace) {
+      this.showLoading(true, "ドロップされたフォルダを登録・スキャン中...");
+      try {
+        for (const dirHandle of dirHandles) {
+          await this.assetWorkspace.addFolderHandle(dirHandle);
+        }
+      } finally {
+        this.showLoading(false);
+      }
+    }
+
+    if (droppedFiles.length === 0) return;
+
+    // 2. シーン YAML ファイル
+    const yamlFile = droppedFiles.find((f) => /\.(yml|yaml)$/i.test(f.name));
+    if (yamlFile) {
+      try {
+        const yamlStr = await yamlFile.text();
+        const sceneData = yaml.load(yamlStr);
+        await this.applySceneData(sceneData);
+        const sceneName = yamlFile.name.replace(/\.[^/.]+$/, "");
         try {
-          entries = [];
-          for await (const entry of dirHandle.values()) {
-            entries.push(entry);
+          this._upsertSavedScene(sceneName, yamlStr);
+        } catch (_) {}
+        this.setStatusText(`ドロップされたシーン「${yamlFile.name}」を復元しました。`);
+      } catch (err) {
+        console.error(err);
+        this.setStatusText(`シーンの読み込みに失敗しました: ${err.message}`);
+      }
+      return;
+    }
+
+    // 3. ZIP アーカイブ（PMX が入っていればモデル読込、VMD のみならモーション適用）
+    const zipFile = droppedFiles.find((f) => f.name.toLowerCase().endsWith(".zip"));
+    if (zipFile) {
+      await this.handleDroppedZip(zipFile);
+      return;
+    }
+
+    // 4. PMX（+ テクスチャ等の同梱ファイル）
+    const pmxFiles = droppedFiles.filter((f) => f.name.toLowerCase().endsWith(".pmx"));
+    if (pmxFiles.length > 0) {
+      await this.assetWorkspace?.addDroppedFiles(droppedFiles);
+      await this.handleModelLoad(droppedFiles);
+      return;
+    }
+
+    // 5. VMD モーション / カメラモーション
+    const vmdFiles = droppedFiles.filter((f) => f.name.toLowerCase().endsWith(".vmd"));
+    if (vmdFiles.length > 0) {
+      await this.assetWorkspace?.addDroppedFiles(droppedFiles);
+      for (const vmdFile of vmdFiles) {
+        await this._applyDroppedVmdFile(vmdFile);
+      }
+      return;
+    }
+
+    // 6. 音声やテクスチャ等の一時アセット追加
+    await this.assetWorkspace?.addDroppedFiles(droppedFiles);
+    this.setStatusText(`${droppedFiles.length}件のファイルをアセットへ追加しました。`);
+  }
+
+  async handleDroppedZip(zipFile) {
+    this.showLoading(true, `ZIP「${zipFile.name}」の目次を確認中...`);
+    try {
+      const tZipStart = performance.now();
+      const toc = await listZipEntries(zipFile);
+      const pmxEntries = toc.filter((e) => e.name.toLowerCase().endsWith(".pmx"));
+
+      if (pmxEntries.length > 0) {
+        let pmxName = pmxEntries[0].name;
+        let targetPmxPath = pmxEntries[0].path;
+        if (pmxEntries.length > 1) {
+          this.showLoading(false);
+          const selectedName = await this.showZipModelSelect(pmxEntries.map((e) => e.name));
+          if (!selectedName) {
+            this.setStatusText("モデルの選択がキャンセルされました。");
+            return;
           }
-        } catch (listErr) {
-          // ルート直下の列挙失敗は呼び出し元へ。サブフォルダはスキップして継続
-          if (!path) throw listErr;
-          console.warn(`Failed to list directory ${path}:`, listErr);
-          return;
+          const matched = pmxEntries.find((e) => e.name === selectedName);
+          targetPmxPath = matched ? matched.path : selectedName;
+          pmxName = selectedName;
         }
-
-        for (const entry of entries) {
-          if (entry.kind === "file") {
-            try {
-              const file = await entry.getFile();
-              const relativePath = path ? `${path}/${entry.name}` : entry.name;
-              Object.defineProperty(file, "webkitRelativePath", {
-                value: relativePath,
-                writable: false,
-                configurable: true
-              });
-              files.push(file);
-            } catch (fileErr) {
-              console.warn(`Failed to get file ${path ? path + "/" : ""}${entry.name}:`, fileErr);
-            }
-          } else if (entry.kind === "directory") {
-            const nextPath = path ? `${path}/${entry.name}` : entry.name;
-            try {
-              await getFilesRecursively(entry, nextPath);
-            } catch (dirErr) {
-              console.warn(`Failed to scan directory ${nextPath}:`, dirErr);
-            }
-          }
-        }
-      };
-
-      await getFilesRecursively(handle);
-
-      if (files.length === 0) {
-        this.setStatusText(
-          `アセットフォルダ「${handle.name}」からファイルを読み込めませんでした。フォルダが移動・削除されていないか確認し、「アセットフォルダを設定・更新」から再選択してください。`
+        this.showLoading(true, `ZIP「${zipFile.name}」から必要ファイルを解凍中...`);
+        const entries = await extractZipEntries(zipFile, { targetPmxPath });
+        this.mmdManager.addFiles(entries);
+        console.info(
+          `[Perf] ZIP解凍 (${zipFile.name}): ${(performance.now() - tZipStart).toFixed(0)}ms (${entries.length}ファイル)`
         );
-        return false;
+
+        this.showLoading(true, "モデルデータを読み込み中...");
+        await this.mmdManager.loadModel(pmxName, zipFile.name);
+        this.updateDeployedModelsList();
+        this.updatePlaybackControls();
+        this.setStatusText(`ZIP「${zipFile.name}」からモデルを読み込みました。`);
+        return;
       }
 
-      await this.handleAssetsDirectorySelected(files);
-      this.clearAssetsReconnectUi();
-      return true;
-    } catch (e) {
-      console.error(e);
-      const isNotFound = e?.name === "NotFoundError";
-      this.setStatusText(
-        isNotFound
-          ? `アセットフォルダ「${handle.name}」が見つかりません。移動・削除された可能性があるため、「アセットフォルダを設定・更新」から再選択してください。`
-          : `アセットフォルダの読み込みに失敗しました: ${e.message}`
-      );
-      return false;
+      const vmdToc = toc.filter((e) => e.name.toLowerCase().endsWith(".vmd"));
+      if (vmdToc.length > 0) {
+        this.showLoading(true, `ZIP「${zipFile.name}」を展開中...`);
+        const entries = await extractZipEntries(zipFile);
+        this.mmdManager.addFiles(entries);
+        const vmdEntries = entries.filter((e) => e.name.toLowerCase().endsWith(".vmd"));
+        this.showLoading(false);
+        for (const entry of vmdEntries) {
+          const fakeFile = new File([entry.blob], entry.name);
+          Object.defineProperty(fakeFile, "webkitRelativePath", {
+            value: entry.path || entry.name,
+            writable: false,
+            configurable: true
+          });
+          await this._applyDroppedVmdFile(fakeFile);
+        }
+        return;
+      }
+
+      this.setStatusText(`ZIP「${zipFile.name}」内に .pmx / .vmd が見つかりませんでした。`);
+    } catch (err) {
+      console.error(err);
+      this.setStatusText(`ZIP読み込みエラー: ${err.message}`);
     } finally {
       this.showLoading(false);
     }
+  }
+
+  async _applyDroppedVmdFile(vmdFile) {
+    const isCamera = /camera|カメラ/i.test(vmdFile.name);
+    if (isCamera) {
+      this.showLoading(true, `カメラモーション「${vmdFile.name}」を適用中...`);
+      try {
+        this.mmdManager.addFiles([vmdFile]);
+        await this.mmdManager.loadCameraMotion(vmdFile.webkitRelativePath || vmdFile.name);
+        this.updateDeployedModelsList();
+        if (this.autoPlayOnMotionToggle?.checked && !this.mmdManager.isPlaying) {
+          this.mmdManager.play();
+        }
+        this.updatePlaybackControls();
+        this.setStatusText(`カメラモーション「${vmdFile.name}」を適用しました。`);
+      } catch (err) {
+        console.error(err);
+        this.setStatusText(`カメラモーション適用エラー: ${err.message}`);
+      } finally {
+        this.showLoading(false);
+      }
+      return;
+    }
+
+    if (this.mmdManager.deployedModels.size === 0) {
+      this.setStatusText(`モーション「${vmdFile.name}」をアセットに追加しました（先にモデルを読み込んでください）。`);
+      return;
+    }
+
+    await this.handleMotionLoadForModel(vmdFile, this.mmdManager.activeModelId);
   }
 
   enterPseudoFullscreen() {
@@ -2814,6 +3057,7 @@ export class UIManager {
 
   dispose() {
     this.stopResourceMonitor();
+    this.assetWorkspace?.dispose();
 
     if (this._zipModelSelectCancel) {
       this._zipModelSelectCancel();
@@ -2830,11 +3074,6 @@ export class UIManager {
       console.warn = this._originalConsole.warn;
       console.error = this._originalConsole.error;
       this._originalConsole = null;
-    }
-
-    if (this._assetsPathReconnectHandler && this.assetsPathDisplay) {
-      this.assetsPathDisplay.removeEventListener("click", this._assetsPathReconnectHandler);
-      this._assetsPathReconnectHandler = null;
     }
 
     for (const cleanup of this._disposables) {

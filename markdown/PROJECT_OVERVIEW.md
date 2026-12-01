@@ -38,6 +38,10 @@ mmd/
     │       └── MmdPbrMaterialBuilder.js
     ├── ui/UIManager.js
     └── utils/
+        ├── AssetWorkspaceManager.js # 複数アセットフォルダ管理・並列スキャン・FileSystemObserver 自動監視
+        ├── db.js                    # IndexedDB（複数フォルダハンドル永続化・旧単一キー自動移行）
+        ├── zipLoader.js             # fflate + Web Worker 高速 ZIP 目次取得・選択解凍・LRU キャッシュ
+        └── zipWorker.js             # ZIP セントラルディレクトリ解析・選択解凍 Worker
 ```
 
 ---
@@ -83,6 +87,12 @@ index.html
 - **PBR 照明最適化**: ambient / contrast（`+0.2`、最低 `1.15`） / shadowDarkness 連動埋め光減衰 / キー主体のライト比 / マテリアル environmentIntensity≈0.42（肌材はさらに抑制）を影コントラスト優先で調整
 - **キーライトギズモ**: シーン中央に Unity 風の向き表示（黄球 + 平行レイ）。グラフィックスパネルで ON/OFF、`webmmd-graphics-settings` に永続化
 - **XR**: 入場時に SSAO / Bloom / DoF / シャープネス / CSM を OFF、退場時に退避したユーザー設定を復元。WebXR コントローラーメッシュは外部 CDN 取得を無効化（オフライン動作・完全 CDN 排除）
+
+### ファイル管理・ワークスペース強化（AssetWorkspaceManager）
+
+- **複数アセットフォルダ対応**: モデル用・モーション用など複数フォルダを登録・個別削除でき、IndexedDB（`assets-folders`）に永続化（旧単一キーから自動移行）。起動時に許可済み（Chrome/Edge 永続許可）フォルダを権限確認なしで並列自動読み込み、未許可フォルダは1クリック一括再接続。
+- **自動フォルダ監視**: `FileSystemObserver`（Chrome/Edge 133+）でエクスプローラー上のファイル追加・削除・変更をリアルタイム検知し、デバウンス付きで一覧を自動更新（非対応環境ではウィンドウフォーカス復帰時の差分検知＋手動再スキャンボタンで補完）。
+- **画面全体ドラッグ＆ドロップ**: フォルダ（登録＆自動監視開始）、PMX（テクスチャ同梱含む即ロード）、VMD（モーション／カメラ自動判別＆即適用）、ZIP（自動展開し PMX ロードまたは VMD 適用）、YAML（シーン復元）、音声ファイルに対応。
 
 ### パフォーマンス・UI・バンドル最適化
 

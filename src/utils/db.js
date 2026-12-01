@@ -13,12 +13,20 @@ export function openDatabase() {
   });
 }
 
-export async function saveDirectoryHandle(handle) {
+export async function saveDirectoryHandles(entries) {
   const db = await openDatabase();
+  const payload = entries.map((e) => ({
+    id: e.id,
+    name: e.name || e.handle?.name || "フォルダ",
+    handle: e.handle,
+    addedAt: e.addedAt || Date.now()
+  }));
   return new Promise((resolve, reject) => {
     const transaction = db.transaction("handles", "readwrite");
     const store = transaction.objectStore("handles");
-    const request = store.put(handle, "assets-folder");
+    const request = store.put(payload, "assets-folders");
+    // レガシー単一キーは不要になったので整理
+    store.delete("assets-folder");
     transaction.oncomplete = () => {
       db.close();
       resolve();
@@ -34,34 +42,71 @@ export async function saveDirectoryHandle(handle) {
   });
 }
 
-export async function getDirectoryHandle() {
+export async function getDirectoryHandles() {
   try {
     const db = await openDatabase();
     return await new Promise((resolve, reject) => {
       const transaction = db.transaction("handles", "readonly");
       const store = transaction.objectStore("handles");
-      const request = store.get("assets-folder");
-      let result = undefined;
-      request.onsuccess = () => {
-        result = request.result;
+      const multiReq = store.get("assets-folders");
+      const legacyReq = store.get("assets-folder");
+      let multiResult;
+      let legacyResult;
+      multiReq.onsuccess = () => {
+        multiResult = multiReq.result;
+      };
+      legacyReq.onsuccess = () => {
+        legacyResult = legacyReq.result;
       };
       transaction.oncomplete = () => {
         db.close();
-        resolve(result);
+        if (Array.isArray(multiResult) && multiResult.length > 0) {
+          resolve(multiResult.filter((e) => e && e.handle));
+          return;
+        }
+        // 旧バージョン（単一フォルダキー）からの自動マイグレーション
+        if (legacyResult) {
+          resolve([
+            {
+              id: `folder-${Date.now()}-legacy`,
+              name: legacyResult.name || "アセットフォルダ",
+              handle: legacyResult,
+              addedAt: Date.now()
+            }
+          ]);
+          return;
+        }
+        resolve([]);
       };
       transaction.onerror = () => {
         db.close();
-        reject(transaction.error || request.error);
+        reject(transaction.error || multiReq.error || legacyReq.error);
       };
       transaction.onabort = () => {
         db.close();
-        reject(transaction.error || request.error || new Error("IndexedDB transaction aborted"));
+        reject(transaction.error || new Error("IndexedDB transaction aborted"));
       };
     });
   } catch (e) {
-    console.error("IndexedDB get error:", e);
-    return null;
+    console.error("IndexedDB getDirectoryHandles error:", e);
+    return [];
   }
+}
+
+export async function saveDirectoryHandle(handle) {
+  await saveDirectoryHandles([
+    {
+      id: `folder-${Date.now()}`,
+      name: handle?.name || "アセットフォルダ",
+      handle,
+      addedAt: Date.now()
+    }
+  ]);
+}
+
+export async function getDirectoryHandle() {
+  const handles = await getDirectoryHandles();
+  return handles.length > 0 ? handles[0].handle : null;
 }
 
 export async function clearDirectoryHandle() {
@@ -70,18 +115,19 @@ export async function clearDirectoryHandle() {
     return await new Promise((resolve, reject) => {
       const transaction = db.transaction("handles", "readwrite");
       const store = transaction.objectStore("handles");
-      const request = store.delete("assets-folder");
+      store.delete("assets-folder");
+      store.delete("assets-folders");
       transaction.oncomplete = () => {
         db.close();
         resolve();
       };
       transaction.onerror = () => {
         db.close();
-        reject(transaction.error || request.error);
+        reject(transaction.error);
       };
       transaction.onabort = () => {
         db.close();
-        reject(transaction.error || request.error || new Error("IndexedDB transaction aborted"));
+        reject(transaction.error || new Error("IndexedDB transaction aborted"));
       };
     });
   } catch (e) {

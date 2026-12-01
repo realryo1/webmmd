@@ -485,6 +485,7 @@ export class MmdManager {
       throw new Error(`Model file ${pmxFileName} not found in uploaded assets.`);
     }
 
+    const tLoadStart = performance.now();
     // ReferenceFileResolver による解決をバイパスし、PreprocessUrl フックを用いてテクスチャ等を完全に解決する
     const pmxBlobUrl = entry.blobUrl;
     const materialBuilder = this._getMaterialBuilder();
@@ -499,6 +500,7 @@ export class MmdManager {
         }
       });
     });
+    const tAfterPmx = performance.now();
 
     container.addAllToScene();
     const mesh = container.meshes[0];
@@ -555,6 +557,10 @@ export class MmdManager {
     this.mmdRuntime.initializeMmdModelPhysics(mmdModel);
     this._optimizeBreastPhysicsDirectly(mmdModel, mesh);
     this._optimizeBodyBasePhysicsDirectly(mmdModel, mesh);
+    const tEnd = performance.now();
+    console.info(
+      `[Perf] モデル読込 (${pmxFileName}): 合計 ${(tEnd - tLoadStart).toFixed(0)}ms (PMX/テクスチャ: ${(tAfterPmx - tLoadStart).toFixed(0)}ms, 物理・構築: ${(tEnd - tAfterPmx).toFixed(0)}ms)`
+    );
 
     const id = "model_" + this._modelIdCounter++;
     this.deployedModels.set(id, {

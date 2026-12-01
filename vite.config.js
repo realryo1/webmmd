@@ -48,6 +48,9 @@ export default defineConfig({
   },
   server: {
     allowedHosts: ['.ts.net'],
+    watch: {
+      ignored: ['**/ref/**', '**/dev-dist/**', '**/dist/**']
+    },
     ...(process.env.TAILSCALE_HMR === '1'
       ? { hmr: { clientPort: 443 } }
       : {})
