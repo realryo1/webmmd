@@ -1107,13 +1107,21 @@ export class UIManager {
     }
   }
 
+  _isInFolderMatching(file, keyword) {
+    const path = (file.webkitRelativePath || file.name).replace(/\\/g, "/").toLowerCase();
+    const lastSlash = path.lastIndexOf("/");
+    if (lastSlash === -1) return false;
+    return path.slice(0, lastSlash).includes(keyword.toLowerCase());
+  }
+
   updateAssetsModelList(files) {
     if (!this.modalModelList) return;
     this.modalModelList.innerHTML = "";
 
     const pmxOrZipFiles = files.filter(file => {
       const name = file.name.toLowerCase();
-      return name.endsWith(".pmx") || name.endsWith(".zip");
+      if (!name.endsWith(".pmx") && !name.endsWith(".zip")) return false;
+      return this._isInFolderMatching(file, "model");
     });
 
     if (pmxOrZipFiles.length === 0) {
@@ -1617,9 +1625,8 @@ export class UIManager {
         const lowerFilter = filterText.toLowerCase();
         let vmdFiles = (this.assetsFiles || []).filter(f => {
           if (!f.name.toLowerCase().endsWith(".vmd")) return false;
-          const path = (f.webkitRelativePath || f.name).replace(/\\/g, "/").toLowerCase();
-          // 指定フォルダ直下の motion フォルダ内のみ
-          return /(^|\/)motion\//.test(path);
+          // フォルダ名に motion を含む（部分一致）フォルダ配下のみ
+          return this._isInFolderMatching(f, "motion");
         });
 
         if (lowerFilter) {
