@@ -2,6 +2,7 @@ import { WebXRState } from "@babylonjs/core/XR/webXRTypes";
 import { WebXRFeatureName } from "@babylonjs/core/XR/webXRFeaturesManager";
 import "@babylonjs/core/XR/features/WebXRControllerPointerSelection";
 import "@babylonjs/core/XR/features/WebXRNearInteraction";
+import "@babylonjs/core/XR/features/WebXRHandTracking";
 import "@babylonjs/core/XR/features/WebXRBackgroundRemover";
 import "@babylonjs/core/Helpers/sceneHelpers";
 import { Vector3, Quaternion } from "@babylonjs/core/Maths/math.vector";
