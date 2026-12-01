@@ -11,6 +11,11 @@ import { MmdPhysics } from "babylon-mmd/esm/Runtime/Physics/mmdPhysics";
 import { MmdCamera } from "babylon-mmd/esm/Runtime/mmdCamera.pure";
 import { VmdLoader } from "babylon-mmd/esm/Loader/vmdLoader";
 import { MmdPbrMaterialBuilder } from "./materials/MmdPbrMaterialBuilder";
+import {
+  findMatchingRayMmdPack,
+  applyRayMmdPackToModel,
+  disposeRayMmdResources
+} from "./materials/RayMmdMaterialApplier";
 
 // babylon-mmd 1.3 ツリーシェイク対応API: 各種ローダー/ランタイムアニメーションの副作用登録
 RegisterPmxLoader();
@@ -95,9 +100,10 @@ export class MmdManager {
   _audioBaseNameIndex = new Map(); // baseName -> blobUrl
 
   materialMode = "standard"; // "standard" | "pbr"
-  keywordPresetsEnabled = false;
+  keywordPresetsEnabled = true;
   _standardMaterialBuilder = null;
   _pbrMaterialBuilder = null;
+  _workspaceFiles = [];
 
   breastPhysicsEnabled = true;
   breastPhysicsInertia = 1.0;
@@ -563,7 +569,7 @@ export class MmdManager {
     );
 
     const id = "model_" + this._modelIdCounter++;
-    this.deployedModels.set(id, {
+    const modelEntry = {
       id,
       mesh,
       mmdModel,
@@ -573,9 +579,16 @@ export class MmdManager {
       audio: null,
       audioAutoplayBlocked: false,
       userMorphOverrides: new Map(),
-      assetContainer: container
-    });
+      assetContainer: container,
+      rayMmdResources: null
+    };
+    this.deployedModels.set(id, modelEntry);
     this.activeModelId = id;
+
+    // PBR モード時はアセットワークスペースから対応する Ray-MMD マテリアルパックを自動検出・適用
+    if (this.materialMode === "pbr" && this._workspaceFiles.length > 0) {
+      await this._tryAutoApplyRayMmd(modelEntry);
+    }
 
     if (this.boneLogEnabled) {
       const boneCount = mmdModel.runtimeBones?.length ?? mesh.skeleton?.bones?.length ?? 0;
@@ -995,8 +1008,43 @@ export class MmdManager {
   }
 
   // モデル1体分の全リソースを解放する共通処理
+  /** アセットワークスペースの全ファイル一覧を同期し、PBR 展開中モデルへ Ray-MMD パックがあれば自動適用する */
+  setWorkspaceFiles(files) {
+    this._workspaceFiles = Array.isArray(files) ? files : [];
+  }
+
+  async _tryAutoApplyRayMmd(modelEntry) {
+    if (!modelEntry || this.materialMode !== "pbr") return null;
+    const pack = findMatchingRayMmdPack(modelEntry.name, this._workspaceFiles);
+    if (!pack) return null;
+    try {
+      return await applyRayMmdPackToModel({
+        modelEntry,
+        scene: this.scene,
+        renderingManager: this.renderingManager,
+        emdEntry: pack.emdEntry,
+        packEntries: pack.packEntries
+      });
+    } catch (err) {
+      console.warn("[RayMMD] 自動適用に失敗:", err);
+      return null;
+    }
+  }
+
+  async autoApplyRayMmdToDeployedModels() {
+    if (this.materialMode !== "pbr" || this._workspaceFiles.length === 0) return 0;
+    let appliedModels = 0;
+    for (const modelEntry of this.deployedModels.values()) {
+      if (modelEntry.rayMmdResources) continue;
+      const res = await this._tryAutoApplyRayMmd(modelEntry);
+      if (res && res.appliedCount > 0) appliedModels++;
+    }
+    return appliedModels;
+  }
+
   _disposeModelEntry(model) {
     if (!model) return;
+    disposeRayMmdResources(model);
 
     if (model.audio) {
       model.audio.pause();

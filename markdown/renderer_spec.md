@@ -128,16 +128,25 @@ index.html (#renderCanvas)
 
 `scene.imageProcessingConfiguration.exposure`（シーン IPC + ポストプロセス）で一元管理。`MmdStandardMaterial.cameraExposure` への個別同期は廃止済み。
 
-### 2.7 PBR 照明最適化
+### 2.7 PBR 照明・質感最適化
 
 - モード切替時（`setMaterialMode`）に以下を自動調整:
-  - `scene.ambientColor`: Standard `(0.5, 0.5, 0.5)` → PBR ベース `(0.1, 0.1, 0.12)`（影濃さ連動でさらに減衰）
-  - `hemiLight.specular`: Standard `(0,0,0)` → PBR `(0.15, 0.15, 0.15)`
-  - `contrast`: Standard 既定値 → PBR 切替時に `+0.2`（最低 `1.15`）。Standard 復帰時に復元
-  - `shadowDarkness`: Standard `0.35` → PBR `0.75`
-- PBR ライト強度（`LIGHT_LEVELS_PBR`）: hemi `0.32` / key `2.2` / fill `0.1` / rim `0.28`  
-  （キー主体。実効値は `shadowDarkness` 連動でさらに減衰）
-- 肌・顔材（材質名に 顔/肌/face/skin 等）: `environmentIntensity` ×0.75・`directIntensity=1.2` を常時適用。キーワード質感 ON 時の肌 SSS translucency は `0.08`
+  - `scene.ambientColor`: Standard `(0.5, 0.5, 0.5)` → PBR ベース `(0.06, 0.065, 0.08)`（影濃さ連動でさらに減衰）
+  - `hemiLight.specular`: Standard `(0,0,0)` → PBR `(0.12, 0.12, 0.14)`
+  - `toneMappingType`: Standard `ACES (1)` → PBR `Khronos PBR Neutral (2)`（肌色・シアンの色相ズレ防止）
+  - `contrast`: Standard 既定値 → PBR 切替時に `+0.06`（最低 `1.06`）。Standard 復帰時に復元
+  - `shadowDarkness`: Standard `0.35` → PBR `0.65`
+- PBR ライト強度（`LIGHT_LEVELS_PBR`）: hemi `0.08` / key `1.25` / fill `0.08` / rim `0.65`  
+  （キー方位 `32°` / 高度 `36°` の正面斜め前上から照らし、強めの背面リム＋同梱スタジオ HDR `public/env/studio.env` で立体感を構築）
+- Bloom（PBR medium 以上で既定 ON）: `threshold=1.08`, `weight=0.28`, `kernel=96`（HDR 発光・強ハイライトのみ滲ませる）
+- SSAO2（PBR デスクトップ medium 以上）: `ssaoRatio=0.65`, `radius=0.85`, `totalStrength=0.65`, `samples=16`, `bilateralSoften=1.0`
+- マテリアル自動質感（`MmdPbrMaterialBuilder`、PBR 既定 ON）:
+  - 全材質共通で `enableSpecularAntiAliasing=true`, `twoSidedLighting=true`
+  - 材質名・英語名・テクスチャ名・PMX `specular`/`shininess` から自動分類：エナメル/ブーツ/袖（`clearCoat`）、サテン/トップス（`metallic=0.22` + `iridescence` + `sheen`）、髪（`anisotropy` + `sheen`）、肌（`subSurface` + 暖色微弱散乱）、瞳（`clearCoat` + 微弱発光）、発光パーツ（`-L` 等、`emissiveIntensity=2.6`）、前髪影デカール等（`noShadowCast=true`）、顔肌（`noShadowReceive=true` により背面からのシャドウマップ貫通を防止）
+- Ray-MMD マテリアルパック対応（`RayMmdMaterialApplier`、PBR 時自動適用）:
+  - アセットフォルダ内からモデル名一致の `.emd`（例: `YYBmikuEX/raymmd/YYB Hatsune Miku_default_1.0ver.emd`）と兄弟フォルダ（`normal/` 含む）を自動検出
+  - `NORMAL_MAP_FILE` 解決時は `normal/` フォルダ内の同名ファイルを最優先して `bumpTexture` へ適用（DirectX 系 `invertNormalMapY=true`）
+  - `OCCLUSION_MAP_FILE` → `ambientTexture`、`ALPHA_MAP_FILE` → `opacityTexture`、`Obj[i].show = false` → メッシュ非表示＆キャスタ除外、`smoothness`/`metalness`/`emissive`/`CUSTOM_ENABLE` を PBRMaterial へ変換適用
 
 ---
 

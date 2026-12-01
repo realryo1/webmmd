@@ -30,7 +30,7 @@ const QUALITY_PRESETS = {
     shadowMapSize: 1024,
     useCascadedShadows: false,
     rimLight: true,
-    bloom: false,
+    bloom: true,
     fxaa: true,
     msaa: 0,
     sharpen: false,
@@ -42,7 +42,7 @@ const QUALITY_PRESETS = {
     shadowMapSize: 2048,
     useCascadedShadows: true,
     rimLight: true,
-    bloom: false,
+    bloom: true,
     fxaa: true,
     msaa: 2,
     sharpen: true,
@@ -75,20 +75,19 @@ const LIGHT_LEVELS_STANDARD = {
 };
 
 /**
- * PBR はエネルギー保存のため同強度だと暗く見える。
- * ただし IBL/fill/hemi が強いとシャドウマップも陰影も消えてのっぺりするため、
- * キーを強く・間接光を弱く保つ。
+ * PBR はスタジオ Prefiltered HDR IBL と 3点＋リム照明を組み合わせる。
+ * キーで立体感を出しつつ、強めのリムで髪・肩・脚の輪郭を際立たせる。
  */
 const LIGHT_LEVELS_PBR = {
-  hemi: 0.32,
-  key: 2.2,
-  fill: 0.1,
-  rim: 0.28
+  hemi: 0.08,
+  key: 1.25,
+  fill: 0.08,
+  rim: 0.65
 };
 
 /** マテリアルモード別の影の濃さ既定（0=無し〜1=真っ黒） */
 const SHADOW_DARKNESS_STANDARD = 0.35;
-const SHADOW_DARKNESS_PBR = 0.75;
+const SHADOW_DARKNESS_PBR = 0.65;
 
 /**
  * Standard(トゥーン)固定。品質プリセットでは解像度以外を触らない。
@@ -146,22 +145,24 @@ export class RenderingManager {
     useCascadedShadows: false,
     shadowDarkness: SHADOW_DARKNESS_STANDARD,
     bloom: false,
-    bloomThreshold: 0.9,
-    bloomWeight: 0.15,
+    // HDR 領域（Emissive 発光パーツ・強ハイライト）のみ綺麗に滲ませ、肌や髪全体は白滲みさせない
+    bloomThreshold: 1.08,
+    bloomWeight: 0.28,
     fxaa: true,
     msaa: 0,
     dof: false,
     sharpen: false,
     ssao: false,
     ibl: true,
-    // 高いと影領域が IBL で埋まりセルフシャドウが見えない
-    iblIntensity: 0.55,
+    // スタジオ Prefiltered HDR IBL の映り込みを活かす既定値
+    iblIntensity: 0.78,
     exposure: 1.0,
     contrast: 1.0,
     rimLight: true,
     // Directional キー（影を落とす主光）の方位・高度（度）
-    keyAzimuth: 130,
-    keyElevation: 55,
+    // カメラは -Z 側・モデル正面は -Z 向き。斜め32°・仰角36°で顔と体に立体的な陰影を作る
+    keyAzimuth: 32,
+    keyElevation: 36,
     keyIntensityMul: 1.0
   };
 
@@ -264,15 +265,18 @@ export class RenderingManager {
     this._keyLightGizmo = new KeyLightGizmo(this.scene);
     this._applyKeyLightDirection();
 
-    // フィルライト（正面の白飛びを避けるため弱め）
-    this.fillLight = new DirectionalLight("fillLight", new Vector3(0.8, -0.4, -0.3), this.scene);
-    this.fillLight.position = new Vector3(-15, 18, 12);
-    this.fillLight.specular = new Color3(0, 0, 0);
+    // フィルライト（キーの反対側・右斜め前からの柔らかい補助光）
+    this.fillLight = new DirectionalLight("fillLight", new Vector3(-0.65, -0.25, 0.72).normalize(), this.scene);
+    this.fillLight.position = new Vector3(18, 12, -20);
+    this.fillLight.diffuse = new Color3(0.92, 0.96, 1.0);
+    this.fillLight.specular = new Color3(0.2, 0.22, 0.25);
     this.fillLight.shadowEnabled = false;
 
-    // リムライト（中品質以上）
-    this.rimLight = new DirectionalLight("rimLight", new Vector3(0.2, 0.15, -1.0), this.scene);
-    this.rimLight.position = new Vector3(-5, 12, 25);
+    // リムライト（背後斜め上からの輪郭強調ライト）
+    this.rimLight = new DirectionalLight("rimLight", new Vector3(0.28, -0.32, -0.90).normalize(), this.scene);
+    this.rimLight.position = new Vector3(-10, 18, 28);
+    this.rimLight.diffuse = new Color3(0.90, 0.96, 1.0);
+    this.rimLight.specular = new Color3(0.85, 0.92, 1.0);
     this.rimLight.shadowEnabled = false;
 
     this._setupImageProcessing();
@@ -480,20 +484,37 @@ export class RenderingManager {
     const darkness =
       typeof this.settings.shadowDarkness === "number" ? this.settings.shadowDarkness : 0;
 
-    // PBR: 影の濃さに応じて埋め光（影非対応ライト）を減衰し、影内の白飛びを抑える
+    // PBR: 影の濃さに応じて埋め光を緩やかに減衰（スタジオの立体感とリム光は維持する）
     let hemiMul = 1;
     let fillMul = 1;
     let rimMul = 1;
     let ambientMul = 1;
     if (this.materialMode === "pbr") {
-      hemiMul = 1 - darkness * 0.7;
-      fillMul = 1 - darkness * 0.85;
-      rimMul = 1 - darkness * 0.35;
-      ambientMul = 1 - darkness * 0.5;
+      hemiMul = 1 - darkness * 0.45;
+      fillMul = 1 - darkness * 0.40;
+      rimMul = 1 - darkness * 0.12;
+      ambientMul = 1 - darkness * 0.45;
     }
 
-    if (this.hemiLight) this.hemiLight.intensity = levels.hemi * hemiMul;
-    if (this.keyLight) this.keyLight.intensity = levels.key * keyMul;
+    if (this.hemiLight) {
+      this.hemiLight.intensity = levels.hemi * hemiMul;
+      if (this.materialMode === "pbr") {
+        this.hemiLight.diffuse = new Color3(0.95, 0.97, 1.0);
+        this.hemiLight.groundColor = new Color3(0.06, 0.07, 0.09);
+        this.hemiLight.specular = new Color3(0.12, 0.12, 0.14);
+      } else {
+        this.hemiLight.diffuse = new Color3(1, 1, 1);
+        this.hemiLight.groundColor = new Color3(0.12, 0.12, 0.14);
+        this.hemiLight.specular = new Color3(0, 0, 0);
+      }
+    }
+    if (this.keyLight) {
+      this.keyLight.intensity = levels.key * keyMul;
+      this.keyLight.diffuse =
+        this.materialMode === "pbr"
+          ? new Color3(1.0, 0.99, 0.97)
+          : new Color3(1, 1, 1);
+    }
     if (this.fillLight) {
       // Standard では fill を完全に無効化（有効なライトはオフでもシェーダーに含まれるため）
       this.fillLight.setEnabled(this.materialMode === "pbr");
@@ -501,13 +522,11 @@ export class RenderingManager {
     }
     if (this.rimLight) this.rimLight.intensity = levels.rim * rimMul;
 
-    // PBR では scene.ambientColor が拡散光に加算されるため低く抑えないとシャドウが白飛びしてコントラスト低下する
+    // PBR では scene.ambientColor を低く抑え、スタジオ HDR IBL と直射光で陰影を作る
     if (this.materialMode === "pbr") {
-      this.scene.ambientColor = new Color3(0.1 * ambientMul, 0.1 * ambientMul, 0.12 * ambientMul);
-      if (this.hemiLight) this.hemiLight.specular = new Color3(0.15, 0.15, 0.15);
+      this.scene.ambientColor = new Color3(0.06 * ambientMul, 0.065 * ambientMul, 0.08 * ambientMul);
     } else {
       this.scene.ambientColor = new Color3(0.5, 0.5, 0.5);
-      if (this.hemiLight) this.hemiLight.specular = new Color3(0, 0, 0);
     }
   }
 
@@ -799,13 +818,21 @@ export class RenderingManager {
     for (const m of meshes) {
       if (!m || m.isDisposed?.()) continue;
       if (typeof m.getTotalVertices === "function" && m.getTotalVertices() === 0) continue;
-      // 完全に見えないメッシュだけ除外。MMD は1メッシュに半透明材が混ざるため
-      // 「一部でも透明 → 全体を除外」にすると影が消える。
-      if (this._isFullyInvisibleCaster(m)) continue;
-      this.shadowGenerator.addShadowCaster(m, false);
-      m.receiveShadows = true;
+      const noRecv = this._hasNoShadowReceive(m);
+      // 完全に見えないメッシュ・noShadowCast 指定材質はキャスタ除外
+      if (!this._isFullyInvisibleCaster(m)) {
+        this.shadowGenerator.addShadowCaster(m, false);
+      }
+      m.receiveShadows = !noRecv;
     }
     mesh.receiveShadows = true;
+  }
+
+  _hasNoShadowReceive(mesh) {
+    const mat = mesh.material;
+    if (!mat) return false;
+    const mats = mat.subMaterials ? mat.subMaterials : [mat];
+    return mats.length > 0 && mats.every((m) => m && m.metadata?.noShadowReceive === true);
   }
 
   removeShadowCaster(mesh) {
@@ -824,8 +851,12 @@ export class RenderingManager {
     if (!mat) return false;
     const mats = mat.subMaterials ? mat.subMaterials : [mat];
     if (!mats.length) return false;
-    // 全マテリアルが完全透明なときだけキャスタにしない
-    return mats.every((m) => m && typeof m.alpha === "number" && m.alpha <= 0.01);
+    // 全マテリアルが完全透明、または noShadowCast（前髪影デカール・瞳ハイライト等）のときキャスタ除外
+    return mats.every(
+      (m) =>
+        m &&
+        ((typeof m.alpha === "number" && m.alpha <= 0.01) || m.metadata?.noShadowCast === true)
+    );
   }
 
   enableReceiveShadows(rootMesh) {
@@ -834,7 +865,7 @@ export class RenderingManager {
       ? [rootMesh, ...rootMesh.getChildMeshes(false)]
       : [rootMesh];
     for (const m of meshes) {
-      m.receiveShadows = true;
+      m.receiveShadows = !this._hasNoShadowReceive(m);
     }
   }
 
@@ -861,8 +892,15 @@ export class RenderingManager {
   _syncImageProcessingMode() {
     const byPost = this.materialMode === "pbr";
     const ipc = this.scene.imageProcessingConfiguration;
-    if (ipc && ipc.applyByPostProcess !== byPost) {
-      ipc.applyByPostProcess = byPost;
+    if (ipc) {
+      if (ipc.applyByPostProcess !== byPost) {
+        ipc.applyByPostProcess = byPost;
+      }
+      // PBR では色相ズレ・肌くすみを防ぐ Khronos PBR Neutral (2)、Standard では ACES (1)
+      const desiredToneMapping = byPost ? 2 : 1;
+      if (ipc.toneMappingType !== desiredToneMapping) {
+        ipc.toneMappingType = desiredToneMapping;
+      }
     }
     if (this.pipeline && this.pipeline.imageProcessingEnabled !== byPost) {
       this.pipeline.imageProcessingEnabled = byPost;
@@ -927,7 +965,7 @@ export class RenderingManager {
     if (p.bloomEnabled) {
       p.bloomThreshold = s.bloomThreshold;
       p.bloomWeight = s.bloomWeight;
-      p.bloomKernel = 64;
+      p.bloomKernel = 96;
       p.bloomScale = 0.5;
     }
 
@@ -975,13 +1013,17 @@ export class RenderingManager {
       this.ssaoPipeline = new SSAO2RenderingPipeline(
         "ssao",
         this.scene,
-        { ssaoRatio: 0.5, blurRatio: 0.5 },
+        { ssaoRatio: 0.65, blurRatio: 0.65 },
         [this.camera]
       );
-      this.ssaoPipeline.radius = 2.0;
-      this.ssaoPipeline.totalStrength = 0.8;
+      // MMD スケール（身長約20）向けに自然なコンタクトシャドウ半径へ最適化
+      this.ssaoPipeline.radius = 0.85;
+      this.ssaoPipeline.totalStrength = 0.65;
       this.ssaoPipeline.expensiveBlur = true;
-      this.ssaoPipeline.samples = 8;
+      this.ssaoPipeline.samples = 16;
+      this.ssaoPipeline.maxZ = 100;
+      this.ssaoPipeline.bilateralSoften = 1.0;
+      this.ssaoPipeline.bilateralTolerance = 1.0;
     }
   }
 
@@ -1083,11 +1125,11 @@ export class RenderingManager {
       const boost = this._envTexture ? 1.0 : 1.15;
       const intensity = typeof this.settings.iblIntensity === "number"
         ? this.settings.iblIntensity
-        : 0.55;
-      // 影の濃さに応じて実効 IBL を減衰（設定値 iblIntensity 自体は保持）
+        : 0.78;
+      // 影の濃さに応じて緩やかに IBL を調整（スタジオハイライトは殺さない）
       const darkness =
         typeof this.settings.shadowDarkness === "number" ? this.settings.shadowDarkness : 0;
-      const darknessMul = 1 - darkness * 0.55;
+      const darknessMul = 1 - darkness * 0.22;
       this.scene.environmentIntensity = Math.max(0, intensity) * boost * darknessMul;
     }
   }
@@ -1210,13 +1252,13 @@ export class RenderingManager {
       if (snap && typeof snap.iblIntensity === "number") {
         this.settings.iblIntensity = snap.iblIntensity;
       } else if (!(this.settings.iblIntensity > 0)) {
-        this.settings.iblIntensity = 0.55;
+        this.settings.iblIntensity = 0.78;
       }
 
-      // PBR への遷移時のみ contrast を補償ブースト（PBR 滞在中の再呼び出しで無限加算しない）
+      // PBR への遷移時のみ contrast を微調整（暗室スタジオ HDR と PBR Neutral の自然なコントラストを活かす）
       if (prev !== "pbr") {
         this._savedContrast = this.settings.contrast;
-        this.setContrast(Math.max(1.15, this._savedContrast + 0.2));
+        this.setContrast(Math.max(1.06, this._savedContrast + 0.06));
         this.settings.shadowDarkness = SHADOW_DARKNESS_PBR;
         if (this.shadowGenerator && typeof this.shadowGenerator.setDarkness === "function") {
           this.shadowGenerator.setDarkness(this._toBabylonShadowDarkness(SHADOW_DARKNESS_PBR));

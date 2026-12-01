@@ -1877,20 +1877,22 @@ export class UIManager {
     }
 
     const s = rm?.settings || {};
-    const modeDefaultDarkness = materialMode === "pbr" ? 0.75 : 0.35;
+    const modeDefaultDarkness = materialMode === "pbr" ? 0.65 : 0.35;
+    // 旧既定の逆光方位 (130°, 55°) が未編集のまま残っている場合は新スタジオ既定へ移行
+    const isLegacyDefaultKey = saved.keyAzimuth === 130 && saved.keyElevation === 55;
     this._applyGraphicsValuesToUiAndEngine({
-      keywordPresetsEnabled: !!saved.keywordPresetsEnabled,
+      keywordPresetsEnabled: saved.keywordPresetsEnabled !== undefined ? !!saved.keywordPresetsEnabled : true,
       exposure: saved.exposure ?? s.exposure ?? 1.0,
-      bloom: !!saved.bloom,
+      bloom: saved.bloom !== undefined ? !!saved.bloom : (materialMode === "pbr" ? !!s.bloom : false),
       fxaa: saved.fxaa !== false,
       dof: !!saved.dof,
       sharpen: !!saved.sharpen,
-      ssao: !!saved.ssao,
+      ssao: saved.ssao !== undefined ? !!saved.ssao : (materialMode === "pbr" ? !!s.ssao : false),
       ibl: saved.ibl !== false,
-      iblIntensity: saved.iblIntensity ?? 0.6,
+      iblIntensity: saved.iblIntensity ?? 0.78,
       keyLightGizmo: !!saved.keyLightGizmo,
-      keyAzimuth: saved.keyAzimuth ?? s.keyAzimuth ?? 130,
-      keyElevation: saved.keyElevation ?? s.keyElevation ?? 55,
+      keyAzimuth: isLegacyDefaultKey ? 32 : (saved.keyAzimuth ?? s.keyAzimuth ?? 32),
+      keyElevation: isLegacyDefaultKey ? 36 : (saved.keyElevation ?? s.keyElevation ?? 36),
       keyIntensityMul: saved.keyIntensityMul ?? s.keyIntensityMul ?? 1.0,
       shadowEnabled: saved.shadowEnabled !== false,
       shadowDarkness: saved.shadowDarkness ?? s.shadowDarkness ?? modeDefaultDarkness
@@ -2510,7 +2512,12 @@ export class UIManager {
   initAssetWorkspace() {
     this.assetWorkspace = new AssetWorkspaceManager({
       onFilesUpdated: async (files, meta) => {
+        this.mmdManager.setWorkspaceFiles(files);
         await this.handleAssetsDirectorySelected(files, { silent: Boolean(meta?.silent) });
+        const applied = await this.mmdManager.autoApplyRayMmdToDeployedModels();
+        if (applied > 0 && !meta?.silent) {
+          this.setStatusText(`Ray-MMD マテリアルを自動適用しました（normal フォルダ優先）。`);
+        }
       },
       onFoldersChanged: (folders) => {
         this.renderAssetFolders(folders);

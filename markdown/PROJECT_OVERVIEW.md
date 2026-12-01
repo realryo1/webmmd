@@ -24,7 +24,7 @@ mmd/
 │   └── renderer_spec.md
 ├── public/
 │   ├── icons/
-│   └── env/                       # 任意の studio.env（無ければフォールバック生成）
+│   └── env/                       # 同梱スタジオ HDR IBL（studio.env、PWA プリキャッシュ）
 └── src/
     ├── main.js                    # エントリー（TextureAlphaChecker パッチ削除済み）
     ├── style.css
@@ -35,7 +35,8 @@ mmd/
     │   ├── MmdManager.js          # babylon-mmd 1.3 ローダ/アニメ/物理
     │   ├── XrManager.js           # WebXR + setXrMode 連携
     │   └── materials/
-    │       └── MmdPbrMaterialBuilder.js
+    │       ├── MmdPbrMaterialBuilder.js
+    │       └── RayMmdMaterialApplier.js # Ray-MMD (.emd/.fx) パック自動検出・適用（normal/ 優先）
     ├── ui/UIManager.js
     └── utils/
         ├── AssetWorkspaceManager.js # 複数アセットフォルダ管理・並列スキャン・FileSystemObserver 自動監視
@@ -79,12 +80,15 @@ index.html
   - **Standard**（既定）: MMD トゥーン（`MmdStandardMaterialBuilder`、アウトライン無効）。品質プリセットでは**解像度も含め固定**（`pixelRatio = 1` 固定、影・rim は `STANDARD_BASELINE` 固定）。Bloom / DoF / Sharpen / SSAO / IBL / MSAA は適用しない
   - **PBR**: 品質プリセットが解像度・影・MSAA・Bloom 等を制御（露出設定は維持）。IBL / SSAO / シネマティック FX あり。専用 UI は PBR 時のみ表示
 - **品質プリセット**: auto / low / medium / high / ultra（端末スコア + 実測 FPS）。PBR 時は解像度・シャドウ解像度もプリセットに一本化（個別 UI 廃止）
-- **影**: 低〜中は ShadowGenerator+PCF、高以上は CascadedShadowGenerator（`numCascades=2`, `autoCalcDepthBounds=true`）。**影 ON/OFF** は Standard / PBR 共通トグル（品質プリセットでは上書きしない）。濃さは UI 調整可（Standard 0.35 / PBR 0.75 既定、`ShadowGenerator.setDarkness(1 - darkness)` で反転適用）。**PBR では濃さに応じ hemi/fill/rim/ambient/IBL も連動減衰**（影内白飛び軽減）。モデルはロード時にキャスタ登録（`alpha <= 0.01` のみ除外）。フラスタム絞り込み + forceBackFacesOnly
-- **ポストFX**: DefaultRenderingPipeline。FXAA は両モード。Bloom / MSAA / DoF / シャープネスは **PBR のみ**。`MmdCamera` 切替時は `setActiveCamera` によりパイプラインおよび SSAO2 をアクティブカメラへ追従
-- **SSAO2**: デスクトップ・medium以上 + PBR で有効。medium 以上で既定 ON（モデルの影感を補完）
-- **IBL**: `public/env/*.env` があれば `CreateFromPrefilteredData`、無ければ 128px キューブ生成（`[+X, -X, +Y, -Y, +Z, -Z]`）。既定強度 0.55。**PBR のみ**適用（実効強度は影の濃さでさらに減衰）
+- **影**: 低〜中は ShadowGenerator+PCF、高以上は CascadedShadowGenerator（`numCascades=2`, `autoCalcDepthBounds=true`）。**影 ON/OFF** は Standard / PBR 共通トグル（品質プリセットでは上書きしない）。濃さは UI 調整可（Standard 0.35 / PBR 0.65 既定、`ShadowGenerator.setDarkness(1 - darkness)` で反転適用）。**PBR では濃さに応じ hemi/fill/rim/ambient/IBL を緩やかに連動減衰**。モデルはロード時にキャスタ登録（`alpha <= 0.01` および前髪影デカール等の `noShadowCast` 材質は除外）。フラスタム絞り込み + forceBackFacesOnly
+- **ポストFX**: DefaultRenderingPipeline。FXAA は両モード。Bloom / MSAA / DoF / シャープネスは **PBR のみ**。PBR では **Khronos PBR Neutral** トーンマッピング（`toneMappingType=2`）と HDR 領域のみ拾うソフト Bloom（`threshold=1.08`, `weight=0.28`, `kernel=96`、medium 以上で既定 ON）を採用。`MmdCamera` 切替時は `setActiveCamera` によりパイプラインおよび SSAO2 をアクティブカメラへ追従
+- **SSAO2**: デスクトップ・medium以上 + PBR で有効。MMD スケール向け調整（`radius=0.85`, `totalStrength=0.65`, `samples=16`, `ssaoRatio=0.65`）で medium 以上既定 ON
+- **IBL**: 暗室スタジオ＋ソフトボックス／縦ストリップ／リムライト構成の Prefiltered HDR 環境マップ **`public/env/studio.env`** をローカル同梱（PWA プリキャッシュ・CDN 不使用）。`CreateFromPrefilteredData` で読込、既定強度 0.78（**PBR のみ**適用）。万一欠損時は 128px キューブをフォールバック生成
 - **マテリアル切替**: 専用スナップショットで再ロード（YAML往復なし）。PBR FX 設定はモード離脱時にスナップショット退避
-- **PBR 照明最適化**: ambient / contrast（`+0.2`、最低 `1.15`） / shadowDarkness 連動埋め光減衰 / キー主体のライト比 / マテリアル environmentIntensity≈0.42（肌材はさらに抑制）を影コントラスト優先で調整
+- **PBR 照明・質感最適化**:
+  - キーライト初期方位をモデル正面斜め前上（方位 32° / 高度 36°）へ最適化し、強めの背面リムライトと暗室スタジオ HDR IBL を組み合わせた立体照明を構築
+  - `MmdPbrMaterialBuilder`: 材質名・英語名・テクスチャ名・PMX `specular`/`shininess` から自動分類（PBR 既定 ON）。エナメル/ブーツ/袖の **ClearCoat**、サテン/トップスの **Iridescence + Sheen**、髪の **Anisotropy + Sheen**、肌の **SubSurface + 暖色微弱散乱**、瞳の **ClearCoat + 微弱発光**、AutoLuminous (`-L` 等) パーツの **HDR Emissive**、顔への背面シャドウ貫通防止（`noShadowReceive`）、および `enableSpecularAntiAliasing` / `twoSidedLighting` を適用
+  - **Ray-MMD マテリアルパック対応（`RayMmdMaterialApplier`）**: アセットワークスペース内からモデル名一致の `.emd` + `.fx` 群を自動検出し、PBR モード時に Normal Map（**`normal/` フォルダ内の同名ファイルを最優先**）、AO Map（`OCCLUSION_MAP_FILE`）、Alpha Map（`ALPHA_MAP_FILE`）、`Obj[i].show = false`（非表示指定）、Smoothness / Metalness / Emissive / `CUSTOM_ENABLE`（Skin / Anisotropy / Cloth / ClearCoat）を自動適用
 - **キーライトギズモ**: シーン中央に Unity 風の向き表示（黄球 + 平行レイ）。グラフィックスパネルで ON/OFF、`webmmd-graphics-settings` に永続化
 - **XR**: 入場時に SSAO / Bloom / DoF / シャープネス / CSM を OFF、退場時に退避したユーザー設定を復元。WebXR コントローラーメッシュは外部 CDN 取得を無効化（オフライン動作・完全 CDN 排除）
 
@@ -112,5 +116,5 @@ index.html
 ## 既知の制限
 
 - **PBR**: マテリアルモーフ非対応。sphere / toon マップは v1 で無効。
-- **IBL**: 同梱 `.env` が無い場合は簡易フォールバック（prefiltered ではない）。`public/env/studio.env` を置くと品質向上。
+- **IBL**: `public/env/studio.env` を同梱し PWA プリキャッシュ。欠損時のみ簡易フォールバックを使用。
 - **胸物理の慣性スライダー**: ランタイムは transformNode の `physicsBody` を走査して damping/gravity を調整。必要に応じて物理再初期化で近似。
